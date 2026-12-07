@@ -131,13 +131,13 @@ export class House {
       const pc = await this.o.chain.playerChain(r.roundId, w.address);
       if (pc.claimed) continue;
       if (cr.status === 'cancelled') {
-        if (pc.paid > 0n) await this.run(w, [{ contractAddress: this.o.gameAddress, entrypoint: 'claim_refund', calldata: [r.roundId] }]);
+        if (pc.paid > 0n) this.o.log(`house: ${w.address} refund round ${r.roundId} (${await this.run(w, [{ contractAddress: this.o.gameAddress, entrypoint: 'claim_refund', calldata: [r.roundId] }])})`);
       } else if (pc.payout > 0n) {
         if ((await this.o.chain.now()) < cr.finalizeAfter) {
           pending = true;
           continue;
         }
-        await this.run(w, [{ contractAddress: this.o.gameAddress, entrypoint: 'claim', calldata: [r.roundId] }]);
+        this.o.log(`house: ${w.address} claimed round ${r.roundId} (${await this.run(w, [{ contractAddress: this.o.gameAddress, entrypoint: 'claim', calldata: [r.roundId] }])})`);
       }
     }
     if (!pending) {
