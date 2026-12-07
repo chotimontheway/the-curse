@@ -3,25 +3,26 @@
 **A hidden-information survival game on Starknet. Somebody in the village is cursed. Nobody knows who, not even them.**
 
 Live demo (Starknet Sepolia): **https://the-curse-self.vercel.app**
-Game contract: [`0x65be5e1cba410ed26e4b58fc448a52952cecdfd506340a01445ee91f6f815f7`](https://sepolia.voyager.online/contract/0x65be5e1cba410ed26e4b58fc448a52952cecdfd506340a01445ee91f6f815f7)
+Game contract: [`0x64e132089a276ba37b0ef34ab7caff3c7c948d039946a67ff939e2c04ae7cc6`](https://sepolia.voyager.online/contract/0x64e132089a276ba37b0ef34ab7caff3c7c948d039946a67ff939e2c04ae7cc6)
 
 ## The game
 
-Players pay an entry fee in STRK and take a seat. The entry fees form the pot.
+Anyone can open a room with its own entry fee (in STRK) and its own minimum and maximum number of players. The creator takes the first seat. Everyone who joins pays the room's fee, and the fees form the pot. Each wallet may have one live room of its own at a time.
 
 - **Curses are hidden.** About one villager in fifteen holds a curse. Nobody is told, not even the holder.
 - **The At Risk list.** Every epoch, Fate posts a public list. It always contains every curse holder, hidden among random innocents. A name that keeps showing up is probably cursed.
-- **Passing blind.** Each epoch you are dealt 3 cards (other villagers). Passing to one moves your curse to them, if you have one. If you do not, the pass is simply spent. You start with 10 passes. Extra passes cost STRK, and each one costs twice the last.
+- **Passing blind.** Each epoch you are dealt 3 cards (other villagers). Passing to one moves your curse to them, if you have one. If you do not, the pass is simply spent. You start with 10 passes on the demo (12 in the full game). You can buy up to 5 more: they cost 0.2, 0.3, 0.4, 0.5 and 0.6 times the room's entry fee.
 - **Fuses.** Every curse has a secret fuse, and each pass shortens it. When a fuse runs out, its holder is taken, and a new curse appears somewhere in the village.
+- **Splits.** A curse that nobody passes for a few epochs splits in two, up to a cap that depends on how many villagers are left. Holding a curse quietly makes things worse for everyone.
 - **Tools.**
-  - A **lantern** privately tells you whether one villager holds a curse.
-  - An **accusation** stakes a pass: if you are right you take one of theirs, if wrong you pay one.
-  - **Charm** keeps curses off you for an epoch.
-  - **Mirror** bounces one pass back.
-  - **Smoke** adds decoys to the list.
-  - **Antidote:** one per round, sold by sealed-bid auction. Drinking it sends a curse you hold to a random villager.
+  - A **lantern** privately tells you whether one villager holds a curse. It costs 0.3 times the fee, at most 3 per round.
+  - An **accusation** stakes a pass: if you are right you take one of theirs, if wrong your pass is burned.
+  - **Charm** wards you for 3 epochs against curses that arrive by chance: new curses, splits, Whirlwind and Antidote redirects. It does not stop a pass.
+  - **Mirror** bounces the next pass sent to you within 3 epochs back to the sender, and tells you who sent it.
+  - Charms and Mirrors cost 0.3 and 0.4 times the fee, the second one double, at most 2 of each per round.
+  - **Antidote:** one per round, sold by sealed-bid auction. Drinking it sends a curse you hold to a random villager, tells you whether you held one, and shields you from everything, passes included, for the rest of that epoch and the next.
 - **Ghosts keep playing.** A taken player can haunt the living (add a name to the list) and predict holders for a share of the ghost pot.
-- **Darkness.** Near the end the list disappears, everyone gets a pass, and fuses burn faster.
+- **Darkness.** Near the end the list disappears, everyone gets a pass, fuses burn faster, and at least 2 curses stay in play while enough villagers are left.
 - **Payouts.**
 
   | Share | Goes to |
@@ -52,35 +53,38 @@ What you still trust Fate with: during a round, Fate sees the hidden state, as a
 ## Architecture
 
 ```
-contracts/          Cairo: CurseGame (escrow, commitments, randomness, auction, payouts) + 35 tests
-packages/engine     Deterministic game engine shared by server, verifier and browser (26 tests)
+contracts/          Cairo: CurseGame (rooms, escrow, commitments, randomness, auction, payouts) + 85 tests
+packages/engine     Deterministic game engine shared by server, verifier and browser (31 tests)
 packages/protocol   Session keys and signed actions (players sign moves with a key kept in the browser)
 packages/server     Fate: runs rounds, talks to the contract, serves the API and the web app
-packages/sim        Balance simulator
+packages/sim        Balance simulator (cli.ts) and item balance experiments (balance.ts)
 apps/web            React + Vite front end (Argent X or Braavos through get-starknet)
 scripts/            deploy, test players, round verifier, chain status
 ```
 
 Each round runs through these steps:
 
-1. `create_round`: players `join` and pay.
+1. `create_round(start_time, entry_fee, min_players, max_players)`: the creator joins as player 0, then players `join` and pay the room's fee.
 2. `start_round`: carries the secret commitment.
 3. `open_round`
 4. Each epoch, `commit_epoch` posts the actions hash and purchase count. Then `finalize_epoch` posts the randomness, the state hash, the public list and the eliminations.
 5. `submit_result`: carries the bundle hash and the payouts.
 6. The challenge window passes. Then players `claim`, and the treasury share is claimed with `claim_treasury`.
 
+Room limits come from the contract config: entry fee bounds, a player floor and cap, how far ahead a room may start, and how many rooms may be live at once (8 on the demo). The owner and Fate are exempt from the live room limits, so the server's house room can always open. Shop prices are basis points of each room's own fee. The owner can move the treasury with `set_treasury`.
+
 ### House players (demo only)
 
-The public demo runs with `MIN_PLAYERS = 4`, so a single visitor cannot fill a table alone. When at least one real player waits in a lobby that is short of the minimum, the server's house wallets join until it is full, then play like any bot. They use public information plus their own private view only (`packages/server/src/bots.ts`, `house.ts`). They are marked "(bot)" in the UI, they claim their own payouts, and a daily cap limits how many rounds they fill.
+The public demo rooms need at least 4 players, so a single visitor cannot fill a table alone. When at least one real player waits in a lobby that is short of the minimum, the server's house wallets join until it is full, then play like any bot. They use public information plus their own private view only (`packages/server/src/bots.ts`, `house.ts`). They are marked "(bot)" in the UI, they claim their own payouts, and a daily cap limits how many rounds they fill. The server refuses to run house players on mainnet.
 
 ## Proof run on Sepolia
 
-Round 1 on the contract above, played by 8 real Sepolia accounts through the API:
+Round 1 on the contract above, played by 8 real Sepolia accounts through the API. One account created the room (1 STRK, 4 to 8 players) and took seat 0, and seven more joined:
 
-- 27 epochs, 2 purchases and an 8.5 STRK pot. Two sealed Antidote bids were voided when both bidders died before revealing, and both deposits came back in full.
+- 29 epochs, 3 purchases (a pass, a Charm, and the winning Antidote bid) and an 8.8 STRK pot. The Antidote went to a sealed 0.3 STRK bid. Its winner drank it, learned they were clean, and took back the rest of the deposit.
+- A second room from the creator's wallet while the first was live was refused on-chain.
 - Every payout claimed, then the treasury share. The contract balance went back to 0.
-- `node scripts/verify-round.ts 1`: all 27 epochs, the secret commitment, every purchase and every payout check out. The bundle hash matches the one posted on-chain.
+- `node scripts/verify-round.ts 1`: all 29 epochs, the secret commitment, every purchase and every payout check out. The bundle hash matches the one posted on-chain.
 
 ## Run it
 
@@ -91,7 +95,7 @@ npm install
 npm test                      # engine tests
 cd contracts && scarb cairo-test && cd ..
 
-# Local mode: no chain, 59 bots fill the room, play at http://localhost:8820
+# Local mode: no chain, bots fill the room up to one seat short, play at http://localhost:8820
 npm run build && npm run server
 ```
 
@@ -101,7 +105,7 @@ Starknet mode, on Sepolia:
 cp .env.example .env          # fill RPC_URL, then:
 node scripts/new-account.ts   # creates a deployer account, fund it with Sepolia STRK
 (cd contracts && scarb build)
-node scripts/deploy.ts        # declares and deploys CurseGame, writes the addresses to .env
+PROFILE=quick node scripts/deploy.ts   # declares and deploys CurseGame, writes the addresses to .env
 MODE=starknet npm run server
 ```
 

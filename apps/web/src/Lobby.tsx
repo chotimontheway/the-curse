@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useState } from 'react';
-import { api, fmtStrk, fmtEvery } from './api.ts';
-import type { Info, RoundListItem } from './api.ts';
-import type { Wallet } from './wallet.ts';
+import { fmtStrk, fmtEvery, isHouseCreator } from './api.ts';
+import type { Info, RoomBounds, RoundListItem } from './api.ts';
+import type { CreateRoomParams, Wallet } from './wallet.ts';
 import { Icon, Sigil } from './Sigil.tsx';
+import { CreateRoom, roomBounds, myLiveRoom } from './CreateRoom.tsx';
 
 function useNow(ms = 1000) {
   const [now, setNow] = useState(Date.now());
@@ -137,23 +138,56 @@ function Notice() {
 
 // ---------- lobby ----------
 
+function sameAddr(a: string, b: string): boolean {
+  try {
+    return BigInt(a) === BigInt(b);
+  } catch {
+    return false;
+  }
+}
+
 export function Lobby(props: {
   info: Info;
+  rooms: RoomBounds | null;
   rounds: RoundListItem[];
   wallet: Wallet | null;
   onOpen: (id: string) => void;
   onJoin: (id: string) => void;
+  onCreate: (p: CreateRoomParams) => Promise<boolean>;
+  onConnect: () => void;
   onHowTo: () => void;
   toast: (t: string, tone?: 'info' | 'bad' | 'good') => void;
 }) {
-  const { info, rounds, onOpen, onJoin } = props;
+  const { info, rounds, onOpen, onJoin, wallet } = props;
   const now = useNow();
   const cfg = info.config;
+  const [creating, setCreating] = useState(false);
+  const bounds = roomBounds(info, props.rooms, rounds);
+  const mine = (r: RoundListItem) => !!wallet && !!r.creator && sameAddr(r.creator, wallet.address);
+  const seated = (r: RoundListItem) => !!wallet && (r.seated ?? []).some((a) => sameAddr(a, wallet.address));
+  // A room this wallet created or already sits in: open it, never join it again.
+  const house = isHouseCreator(info, wallet?.address);
+  // House wallets create rooms without a seat, so only a real seat counts for them.
+  const inRoom = (r: RoundListItem) => seated(r) || (mine(r) && !house);
+  const capped = bounds.full && !house;
+  const myLive = myLiveRoom(info, rounds, wallet?.address);
   const gathering = rounds.filter((r) => r.phase === 'lobby');
   const live = rounds.filter((r) => ['starting', 'open', 'resolving', 'finishing'].includes(r.phase));
   const done = rounds.filter((r) => r.phase === 'ended' || r.phase === 'cancelled').slice(0, 8);
-  const next = gathering[0];
+  // The hero advertises the room closest to starting that this wallet can still join:
+  // most seats taken, then the earliest start.
+  const next = [...gathering].filter((r) => r.players < r.maxPlayers && !inRoom(r)).sort((a, b) => b.players - a.players || a.startTime - b.startTime)[0];
   const nextIn = next ? next.startTime * 1000 - now : 0;
+  const createBtn = (big: boolean) => (
+    <button
+      className={big ? `${next ? 'ghost-btn' : 'btn glow'} big` : 'ghost-btn small'}
+      disabled={capped}
+      title={capped ? `All ${bounds.maxLive} room slots are in play` : myLive ? `You already have a live room (round ${myLive.id}): one per wallet` : 'Open a room with your own fee and size'}
+      onClick={() => setCreating(true)}
+    >
+      <Icon name="flame" size={big ? 18 : 14} /> Create a room
+    </button>
+  );
 
   return (
     <div className="lobby">
@@ -172,22 +206,18 @@ export function Lobby(props: {
             <b> Last one standing takes {cfg.payoutBps.first / 100}% of the pot.</b>
           </p>
           <div className="hero-cta">
-            {next ? (
+            {next && (
               <button className="btn big glow" onClick={() => onJoin(next.id)}>
-                <Icon name="flame" /> Join round {next.id} · {cfg.entryFee} STRK
+                <Icon name="flame" /> Join round {next.id} · {fmtStrk(next.entryFee, 3)} STRK
               </button>
-            ) : (
-              info.mode === 'local' && (
-                <button className="btn big glow" onClick={async () => { const { id } = await api.devNewRound(); props.toast(`Round ${id} is gathering`, 'good'); }}>
-                  <Icon name="flame" /> Open a new round
-                </button>
-              )
             )}
+            {createBtn(true)}
             <button className="ghost-btn big" onClick={props.onHowTo}><Icon name="scroll" /> How it works</button>
           </div>
           {next && (
             <div className="hero-ticker">
-              <span><Icon name="people" size={16} /> {next.players}/{next.maxPlayers} gathered</span>
+              <span><Icon name="coin" size={16} /> {fmtStrk(next.entryFee, 3)} STRK a seat</span>
+              <span><Icon name="people" size={16} /> {next.players}/{next.maxPlayers} gathered ({next.minPlayers} to {next.maxPlayers} players)</span>
               <span><Icon name="coin" size={16} /> {fmtStrk(next.pool, 0)} STRK pot</span>
               <span><Icon name="hourglass" size={16} /> {next.players < next.minPlayers ? `${next.minPlayers - next.players} more needed` : nextIn > 0 ? `curses drawn in ${fmtDuration(nextIn)}` : 'drawing now'}</span>
             </div>
@@ -195,7 +225,7 @@ export function Lobby(props: {
           {info.mode === 'starknet' && (
             <p className="small muted">
               Starknet Sepolia testnet: get test STRK from the <a href="https://starknet-faucet.vercel.app/" target="_blank" rel="noreferrer">faucet</a>.
-              {(info.houseAddresses?.length ?? 0) > 0 && ` Alone in a lobby? Once you join, house bots fill the table up to ${next?.minPlayers ?? 'the minimum'} players. They are marked "(bot)" and see only what a player sees.`}
+              {(info.houseAddresses?.length ?? 0) > 0 && ` Alone in a small room? Once you join, house bots fill the table up to its minimum. They are marked "(bot)" and see only what a player sees.`}
             </p>
           )}
         </div>
@@ -228,9 +258,12 @@ export function Lobby(props: {
       <section className="rounds">
         <div className="section-head">
           <h2>Rounds</h2>
-          <span className="muted small">{live.length} live · {gathering.length} gathering</span>
+          <div className="section-tools">
+            <span className="muted small">{live.length} live · {gathering.length} gathering{Number.isFinite(bounds.maxLive) ? ` · ${bounds.live} of ${bounds.maxLive} room slots in play` : ''}</span>
+            {createBtn(false)}
+          </div>
         </div>
-        {gathering.length + live.length + done.length === 0 && <p className="muted">No rounds yet.</p>}
+        {gathering.length + live.length + done.length === 0 && <p className="muted">No rounds yet. Create the first room.</p>}
         <div className="round-grid">
           {[...gathering, ...live, ...done].map((r) => {
             const startsIn = r.startTime * 1000 - now;
@@ -239,7 +272,7 @@ export function Lobby(props: {
             return (
               <article key={r.id} className={`round-card ${r.phase} ${isLive ? 'live' : ''}`} onClick={() => onOpen(r.id)}>
                 <header>
-                  <span className="round-no">Round {r.id}</span>
+                  <span className="round-no">Round {r.id}{mine(r) && <span className="chip gold rc-mine">yours</span>}</span>
                   <span className={`chip ${r.phase === 'lobby' ? 'gold' : isLive ? 'red' : ''}`}>{isLive && <span className="pulse-dot" />}{PHASE_LABEL[r.phase] ?? r.phase}</span>
                 </header>
                 <div className="rc-pot">
@@ -248,6 +281,8 @@ export function Lobby(props: {
                 </div>
                 <div className="rc-bar"><div style={{ width: `${Math.round(fill * 100)}%` }} /></div>
                 <dl>
+                  <div><dt>Entry fee</dt><dd>{fmtStrk(r.entryFee, 3)} STRK</dd></div>
+                  <div><dt>Players</dt><dd>{r.minPlayers} to {r.maxPlayers}</dd></div>
                   <div><dt>{r.phase === 'lobby' ? 'Gathered' : 'Alive'}</dt><dd>{r.survivors !== null && r.phase !== 'lobby' ? `${r.survivors} / ${r.players}` : `${r.players} / ${r.maxPlayers}`}</dd></div>
                   {r.phase === 'lobby' && (
                     <div><dt>Starts</dt><dd>{r.players < r.minPlayers ? `needs ${r.minPlayers - r.players} more` : startsIn > 0 ? `in ${fmtDuration(startsIn)}` : 'any moment'}</dd></div>
@@ -255,14 +290,24 @@ export function Lobby(props: {
                   {r.epoch !== null && r.phase !== 'lobby' && <div><dt>Epoch</dt><dd>{r.epoch}</dd></div>}
                 </dl>
                 <footer>
-                  {r.phase === 'lobby' && <button className="btn" onClick={(e) => { e.stopPropagation(); onJoin(r.id); }}>Join</button>}
-                  <button className="ghost-btn" onClick={(e) => { e.stopPropagation(); onOpen(r.id); }}>{r.phase === 'ended' ? 'Results' : 'Watch'}</button>
+                  {r.phase === 'lobby' && inRoom(r) ? (
+                    <button className="btn" onClick={(e) => { e.stopPropagation(); onOpen(r.id); }}>Open</button>
+                  ) : (
+                    <>
+                      {r.phase === 'lobby' && r.players < r.maxPlayers && <button className="btn" onClick={(e) => { e.stopPropagation(); onJoin(r.id); }}>Join</button>}
+                      <button className="ghost-btn" onClick={(e) => { e.stopPropagation(); onOpen(r.id); }}>{r.phase === 'ended' ? 'Results' : 'Watch'}</button>
+                    </>
+                  )}
                 </footer>
               </article>
             );
           })}
         </div>
       </section>
+
+      {creating && (
+        <CreateRoom info={info} rooms={props.rooms} rounds={rounds} wallet={wallet} onCreate={props.onCreate} onConnect={props.onConnect} onOpen={onOpen} onClose={() => setCreating(false)} />
+      )}
 
       <section className="pillars">
         <div>

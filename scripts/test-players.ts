@@ -1,7 +1,10 @@
 // Test players for Sepolia: real OpenZeppelin accounts funded by the deployer.
 //   node scripts/test-players.ts setup [count]   create, fund and deploy accounts
 //   node scripts/test-players.ts sweep [keep]     send each player's STRK back to the deployer
-//   node scripts/test-players.ts join <round>    every player pays the entry fee
+//   node scripts/test-players.ts create [fee] [min] [max] [startIn]
+//                                                player 0 creates a room (fee in STRK, start in
+//                                                seconds) and joins it automatically
+//   node scripts/test-players.ts join <round>    every other player pays the room's entry fee
 //   node scripts/test-players.ts play <round>    sign in and play through the server API
 // Keys live in data/test-players.json (gitignored). Sepolia only.
 import fs from 'node:fs';
@@ -11,6 +14,7 @@ import { Account, RpcProvider, CallData, ec, hash, num, stark, uint256, shortStr
 import { actionHash } from '@curse/engine';
 import type { Action } from '@curse/engine';
 import { sessionTypedData, signHash, publicKeyOf, starkKeyOf, readMessageHash, actionMessageHash } from '@curse/protocol';
+import { roundCreatedId } from '../packages/server/src/starknet-chain.ts';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const env: Record<string, string> = {};
@@ -43,6 +47,20 @@ const u256 = (x: bigint) => {
   return [v.low, v.high];
 };
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const strkOf = (w: bigint) => Number(w / 10n ** 15n) / 1000;
+// "1.5" -> wei, exactly.
+const parseStrk = (x: string) => {
+  const m = x.trim().match(/^(\d+)(?:\.(\d{1,18}))?$/);
+  if (!m) throw new Error(`bad STRK amount ${x}`);
+  return BigInt(m[1]) * 10n ** 18n + BigInt((m[2] ?? '').padEnd(18, '0') || '0');
+};
+const gameView = async (entrypoint: string, calldata: (string | number)[]) => (await provider.callContract({ contractAddress: GAME, entrypoint, calldata: calldata.map((x) => num.toHex(x)) })).map((x) => BigInt(x));
+// get_round felts: ... antidote_void [25], entry_fee [26..27], min_players [28], max_players [29], creator [30].
+const roomOf = async (round: string) => {
+  const r = await gameView('get_round', [round]);
+  if (r.length < 31) throw new Error('get_round is too short: is GAME_ADDRESS a v2 contract?');
+  return { fee: r[26] + (r[27] << 128n), minPlayers: Number(r[28]), maxPlayers: Number(r[29]), creator: num.toHex(r[30]) };
+};
 
 const chain = shortString.decodeShortString(await provider.getChainId());
 if (chain !== 'SN_SEPOLIA') throw new Error('test players are for Sepolia only');
@@ -88,11 +106,35 @@ if (cmd === 'setup') {
     }
   }
   console.log(`deployer now holds ${Number((await balance(deployer.address)) / 10n ** 15n) / 1000} STRK`);
+} else if (cmd === 'create') {
+  // Player 0 creates the room: approve the fee and create_round in one multicall.
+  const [, feeArg, minArg, maxArg, startArg] = process.argv.slice(2);
+  const p = load()[0];
+  if (!p) throw new Error('run setup first');
+  const fee = parseStrk(feeArg ?? '1');
+  const minPlayers = Number(minArg ?? '4');
+  const maxPlayers = Number(maxArg ?? String(Math.max(minPlayers, 8)));
+  const block = (await provider.getBlockWithTxHashes('latest')) as { timestamp?: number };
+  const startTime = Number(block.timestamp ?? Math.floor(Date.now() / 1000)) + Number(startArg ?? '600');
+  const { transaction_hash } = await acct(p).execute([
+    { contractAddress: STRK, entrypoint: 'approve', calldata: [GAME, ...u256(fee)] },
+    { contractAddress: GAME, entrypoint: 'create_round', calldata: [num.toHex(startTime), ...u256(fee), num.toHex(minPlayers), num.toHex(maxPlayers)] },
+  ]);
+  const rc = (await provider.waitForTransaction(transaction_hash)) as unknown as { execution_status?: string; revert_reason?: string; events?: { from_address?: string; keys?: string[] }[] };
+  if (rc.execution_status && rc.execution_status !== 'SUCCEEDED') throw new Error(`create_round reverted: ${rc.revert_reason ?? 'unknown'} (${transaction_hash})`);
+  const id = roundCreatedId(rc, GAME);
+  console.log(`room ${id ?? '(id not found in the receipt)'} created by ${p.address}: ${strkOf(fee)} STRK, ${minPlayers} to ${maxPlayers} players, starts at ${startTime} (${transaction_hash})`);
 } else if (cmd === 'join') {
   const round = arg!;
-  const cfg = await provider.callContract({ contractAddress: GAME, entrypoint: 'get_config', calldata: [] });
-  const fee = BigInt(cfg[4]) + (BigInt(cfg[5]) << 128n);
+  const { fee } = await roomOf(round);
+  console.log(`room ${round}: entry fee ${strkOf(fee)} STRK`);
   for (const p of load()) {
+    // The creator joined when creating the room; joining again would revert.
+    const st = await gameView('player_stats', [round, p.address]);
+    if (st[0] !== 0n) {
+      console.log(`already in ${p.address}`);
+      continue;
+    }
     try {
       const { transaction_hash } = await acct(p).execute([
         { contractAddress: STRK, entrypoint: 'approve', calldata: [GAME, ...u256(fee)] },
@@ -127,13 +169,14 @@ if (cmd === 'setup') {
       return false;
     }
   };
-  const view = async (entrypoint: string, calldata: (string | number)[]) => (await provider.callContract({ contractAddress: GAME, entrypoint, calldata: calldata.map((x) => num.toHex(x)) })).map((x) => BigInt(x));
   const price = async (entrypoint: string, calldata: (string | number)[]) => {
-    const o = await view(entrypoint, calldata);
+    const o = await gameView(entrypoint, calldata);
     return o[0] + (o[1] << 128n);
   };
   const info = await api('info');
   const t = info.timing;
+  // Bids and deposits scale with the room's own fee: bids 0.3x and 0.5x, deposit 1x.
+  const roomFee = (await roomOf(round)).fee;
   const players = load().map((p) => ({ ...p, sess: stark.randomAddress(), acted: -1, nonce: Date.now(), bid: 0n, salt: '', revealed: false, withdrawn: false, claimed: false }));
   for (const p of players) {
     const pub = publicKeyOf(p.sess);
@@ -161,16 +204,16 @@ if (cmd === 'setup') {
     if (g && snap.phase === 'open') {
       // Antidote: players 2 and 3 seal bids during the commit window, reveal in the reveal window.
       if (c.openTime && !c.gameOver) {
-        for (const [k, bidStrk] of [[2, 0.3], [3, 0.5]] as const) {
+        for (const [k, bidBps] of [[2, 3000n], [3, 5000n]] as const) {
           const p = players[k];
           if (!p || !g.players[k]?.alive) continue;
           if (!p.bid && now >= c.openTime + t.antidoteCommitStart + 5 && now < c.openTime + t.antidoteCommitEnd - 20) {
-            p.bid = BigInt(Math.round(bidStrk * 1000)) * 10n ** 15n;
+            p.bid = (roomFee * bidBps) / 10000n;
             p.salt = stark.randomAddress();
             const u = uint256.bnToUint256(p.bid);
             const h = num.toHex(hash.computePoseidonHashOnElements([u.low, u.high, p.salt, p.address]));
-            const deposit = 10n ** 18n; // 1 STRK, more than the bid, so the bid stays hidden
-            if (!(await send(p, [{ contractAddress: STRK, entrypoint: 'approve', calldata: [GAME, ...u256(deposit)] }, { contractAddress: GAME, entrypoint: 'antidote_commit', calldata: [round, h, ...u256(deposit)] }], `player ${k} seals a ${bidStrk} STRK bid with a 1 STRK deposit`))) p.bid = 0n;
+            const deposit = roomFee; // 1x the fee, more than the bid, so the bid stays hidden
+            if (!(await send(p, [{ contractAddress: STRK, entrypoint: 'approve', calldata: [GAME, ...u256(deposit)] }, { contractAddress: GAME, entrypoint: 'antidote_commit', calldata: [round, h, ...u256(deposit)] }], `player ${k} seals a ${strkOf(p.bid)} STRK bid with a ${strkOf(deposit)} STRK deposit`))) p.bid = 0n;
           }
           if (p.bid && !p.revealed && now >= c.openTime + t.antidoteCommitEnd + 5 && now < c.openTime + t.antidoteRevealEnd - 10) {
             p.revealed = await send(p, [{ contractAddress: GAME, entrypoint: 'antidote_reveal', calldata: [round, ...u256(p.bid), p.salt] }], `player ${k} reveals`);
@@ -191,14 +234,20 @@ if (cmd === 'setup') {
         // Mid-round purchases, paid at the contract's current price.
         if (k === 0 && !boughtPass && g.epoch >= 1) {
           const cost = await price('pass_price', [round, p.address, 1]);
-          boughtPass = await send(p, [{ contractAddress: STRK, entrypoint: 'approve', calldata: [GAME, ...u256(cost)] }, { contractAddress: GAME, entrypoint: 'buy_passes', calldata: [round, 1] }], `player 0 buys a pass for ${Number(cost / 10n ** 15n) / 1000} STRK`);
+          boughtPass = await send(p, [{ contractAddress: STRK, entrypoint: 'approve', calldata: [GAME, ...u256(cost)] }, { contractAddress: GAME, entrypoint: 'buy_passes', calldata: [round, 1] }], `player 0 buys a pass for ${strkOf(cost)} STRK`);
         }
-        if (k === 1 && !boughtCharm && g.epoch >= 2) {
+        if (k === 1 && !boughtCharm && g.epoch >= 2 && v.charmsBought < (info.config?.maxCharms ?? 2)) {
           const cost = await price('item_price', [round, p.address, 1, 1]);
           boughtCharm = await send(p, [{ contractAddress: STRK, entrypoint: 'approve', calldata: [GAME, ...u256(cost)] }, { contractAddress: GAME, entrypoint: 'buy_item', calldata: [round, 1, 1] }], `player 1 buys a charm for ${Number(cost / 10n ** 15n) / 1000} STRK`);
         }
-        if (v.items.charm + credited('charm') > 0 && !(me.pending as Action[]).some((a) => a.t === 'useItem')) await act(p, g.epoch, { t: 'useItem', p: k, item: 'charm' }, `player ${k} uses a charm`);
+        // The Charm wards for several epochs: use it only when no ward is active.
+        if (v.items.charm + credited('charm') > 0 && !v.charmActive && !(me.pending as Action[]).some((a) => a.t === 'useItem' && a.item === 'charm')) await act(p, g.epoch, { t: 'useItem', p: k, item: 'charm' }, `player ${k} uses a charm`);
         if (v.items.antidote + credited('antidote') > 0) await act(p, g.epoch, { t: 'useItem', p: k, item: 'antidote' }, `player ${k} drinks the antidote`);
+        for (const n of (me.notes ?? []) as { epoch: number; note: { t: string; held?: boolean; from?: number } }[]) {
+          if (n.epoch !== g.epoch - 1) continue;
+          if (n.note.t === 'antidoteUsed') console.log(`  player ${k}: the antidote found ${n.note.held ? 'a curse' : 'nothing'} to lift`);
+          if (n.note.t === 'mirrorUsed') console.log(`  player ${k}: the mirror bounced a pass from player ${n.note.from}`);
+        }
         if (listed && pub.riskStreak >= 2 && v.passes + credited('pass') > 0 && v.cards.length) await act(p, g.epoch, { t: 'pass', p: k, target: v.cards[(g.epoch + k) % v.cards.length] }, `player ${k} passes`);
         if (!g.riskList && v.absenceN === null) await act(p, g.epoch, { t: 'setAbsence', p: k, n: 1 }, `player ${k} sets a standing order`);
       }
@@ -230,5 +279,5 @@ if (cmd === 'setup') {
   }
   for (const [i, p] of players.entries()) console.log(`player ${i} ${p.address} balance ${Number((await balance(p.address)) / 10n ** 15n) / 1000} STRK`);
 } else {
-  console.log('usage: node scripts/test-players.ts setup [count] | join <round> | play <round>');
+  console.log('usage: node scripts/test-players.ts setup [count] | sweep [keep] | create [fee] [min] [max] [startIn] | join <round> | play <round>');
 }

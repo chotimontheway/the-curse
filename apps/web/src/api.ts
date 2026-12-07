@@ -12,8 +12,26 @@ export interface Info {
   tokenAddress: string | null;
   explorer: string;
   houseAddresses?: string[];
+  // The contract owner and Fate (starknet mode; null or missing in local mode).
+  // Rooms they create seat nobody, and the live room caps do not bind them.
+  owner?: string | null;
+  fate?: string | null;
   timing: { challengeSeconds: number; cancelGrace: number; stallTimeout: number; antidoteCommitStart: number; antidoteCommitEnd: number; antidoteRevealEnd: number };
+  // The base engine config: caps, epochs, free passes and price bps. Its
+  // entryFee, minPlayers and maxPlayers are NOT the truth for any one room.
   config: GameConfig;
+  // What a creator may choose for a new room, and how many rooms are in play.
+  rooms?: RoomBounds;
+}
+
+export interface RoomBounds {
+  minEntryFee: string; // wei
+  maxEntryFee: string; // wei
+  minPlayersFloor: number;
+  maxPlayersCap: number;
+  maxLiveRounds: number;
+  maxLobbyLead: number; // seconds
+  liveRounds: number;
 }
 
 export interface RoundListItem {
@@ -26,6 +44,9 @@ export interface RoundListItem {
   pool: string;
   survivors: number | null;
   epoch: number | null;
+  entryFee: string; // wei, this room's own fee
+  creator: string;
+  seated?: string[]; // gathering rooms only: the wallets already seated
 }
 
 export interface PublicSnapshot {
@@ -47,6 +68,8 @@ export interface PublicSnapshot {
     antidoteSettled: boolean;
     antidoteVoid: boolean;
     antidoteWinner: string | null;
+    entryFee: string; // wei, this room's own fee
+    creator: string;
   } | null;
   game: PublicView | null;
   lastLogs: PublicEpochLog[];
@@ -63,13 +86,16 @@ export interface Receipt {
   fateSig: [string, string];
 }
 
+// Cost of the next one of each kind, in wei, Night Market included.
 export interface Prices {
-  passes: string;
+  passes?: string;
+  pass?: string; // accepted as an alias of passes
   lantern: string;
   charm: string;
   mirror: string;
-  smoke: string;
 }
+
+export const passQuote = (p: Prices | null | undefined): string | undefined => p?.passes ?? p?.pass;
 
 export interface PrivateSnapshot {
   index: number;
@@ -88,6 +114,8 @@ export interface PrivateSnapshot {
     antidoteDeposit: string;
     antidoteBid: string;
     antidoteWithdrawn: boolean;
+    charmsBought?: number;
+    mirrorsBought?: number;
   } | null;
 }
 
@@ -109,13 +137,78 @@ export const api = {
   devJoin: (roundId: string, player: string) => call<{ index: number }>('/api/dev/join', { roundId, player }),
   devBuy: (body: unknown) => call<unknown>('/api/dev/buy', body),
   devAntidote: (body: unknown) => call<unknown>('/api/dev/antidote', body),
-  devNewRound: () => call<{ id: string }>('/api/dev/new-round', {}),
+  devCreateRoom: (body: { player: string; entryFee: string; minPlayers: number; maxPlayers: number; startInSeconds?: number }) => call<{ roundId: string | number }>('/api/dev/create-room', body),
 };
 
+// Live public snapshots of one round. A failed or dropped stream (for example a
+// 404 while the server has not picked up a room created a moment ago) is
+// reopened after a short, growing delay until the returned function is called.
 export function streamRound(id: string, onSnap: (s: PublicSnapshot) => void): () => void {
-  const es = new EventSource(`/api/rounds/${id}/stream`);
-  es.addEventListener('public', (ev) => onSnap(JSON.parse((ev as MessageEvent).data)));
-  return () => es.close();
+  let es: EventSource | null = null;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let closed = false;
+  let delay = 1000;
+  const open = () => {
+    if (closed) return;
+    es = new EventSource(`/api/rounds/${id}/stream`);
+    es.addEventListener('public', (ev) => {
+      delay = 1000;
+      onSnap(JSON.parse((ev as MessageEvent).data));
+    });
+    es.onerror = () => {
+      es?.close();
+      es = null;
+      if (closed) return;
+      timer = setTimeout(open, delay);
+      delay = Math.min(delay * 2, 10_000);
+    };
+  };
+  open();
+  return () => {
+    closed = true;
+    if (timer) clearTimeout(timer);
+    es?.close();
+  };
+}
+
+// True when the address is the contract owner or Fate: they create rooms
+// without a seat and are exempt from the live room caps.
+export function isHouseCreator(info: Info, address: string | null | undefined): boolean {
+  if (!address) return false;
+  try {
+    const a = BigInt(address);
+    return [info.owner, info.fate].some((x) => !!x && BigInt(x) === a);
+  } catch {
+    return false;
+  }
+}
+
+// Wait until the server knows a round (its runner exists), up to timeoutMs.
+// Returns false on timeout.
+export async function waitForRound(id: string, timeoutMs = 30_000): Promise<boolean> {
+  const until = Date.now() + timeoutMs;
+  for (;;) {
+    try {
+      await api.round(id);
+      return true;
+    } catch {
+      if (Date.now() >= until) return false;
+      await new Promise((r) => setTimeout(r, 1500));
+    }
+  }
+}
+
+// Plain words for the contract's room-creation revert reasons. Wallets show
+// them as text or as hex short strings, so both forms are matched.
+const CREATE_REVERTS: [string, string][] = [
+  ['you already have a live room', 'You already have a live room. Each wallet may run one room at a time: open it from the lobby, or create another once it ends or is cancelled.'],
+  ['too many live rounds', 'Every room slot is in play right now. A slot frees up when a round ends; join a gathering room meanwhile.'],
+];
+const shortHex = (t: string) => '0x' + [...t].map((c) => c.charCodeAt(0).toString(16).padStart(2, '0')).join('');
+export function friendlyCreateError(msg: string): string {
+  const low = msg.toLowerCase();
+  for (const [reason, text] of CREATE_REVERTS) if (low.includes(reason) || low.includes(shortHex(reason))) return text;
+  return msg;
 }
 
 export const STRK = 10n ** 18n;
@@ -126,6 +219,23 @@ export function fmtStrk(wei: string | bigint | null | undefined, digits = 2): st
   const frac = Number(v % STRK) / 1e18;
   const n = Number(whole) + frac;
   return n.toLocaleString('en-US', { maximumFractionDigits: digits });
+}
+
+// Exact STRK decimal string to wei. Throws on anything that is not a plain
+// non-negative decimal with at most 18 fraction digits.
+export function parseStrk(s: string): bigint {
+  const t = s.trim();
+  const m = t.match(/^(\d*)(?:\.(\d{0,18}))?$/);
+  if (!t || !m || (m[1] === '' && !m[2])) throw new Error('not a STRK amount');
+  return BigInt(m[1] || '0') * STRK + BigInt((m[2] ?? '').padEnd(18, '0') || '0');
+}
+
+// Wei to an exact STRK decimal string with no trailing zeros ("2.5", "10").
+export function weiToStrk(wei: string | bigint): string {
+  const v = BigInt(wei);
+  const whole = v / STRK;
+  const frac = (v % STRK).toString().padStart(18, '0').replace(/0+$/, '');
+  return frac ? `${whole}.${frac}` : `${whole}`;
 }
 
 export function fmtEvery(ms: number): string {

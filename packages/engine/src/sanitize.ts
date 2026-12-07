@@ -1,7 +1,7 @@
 import type { Action, CreditKind, ItemKind } from './types.ts';
 
-export const ITEM_KINDS: readonly ItemKind[] = ['charm', 'mirror', 'smoke', 'antidote'];
-export const CREDIT_KINDS: readonly CreditKind[] = ['pass', 'lantern', 'charm', 'mirror', 'smoke', 'antidote'];
+export const ITEM_KINDS: readonly ItemKind[] = ['charm', 'mirror', 'antidote'];
+export const CREDIT_KINDS: readonly CreditKind[] = ['pass', 'lantern', 'charm', 'mirror', 'antidote'];
 const TARGETED = new Set(['pass', 'lantern', 'accuse', 'haunt', 'predict']);
 
 const isIndex = (x: unknown, n: number): x is number => typeof x === 'number' && Number.isInteger(x) && x >= 0 && x < n;

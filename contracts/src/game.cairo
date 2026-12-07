@@ -21,29 +21,40 @@ pub const STATUS_RESULT: u8 = 4;
 pub const STATUS_FROZEN: u8 = 5;
 pub const STATUS_CANCELLED: u8 = 6;
 
+// Item ids. Id 3 (the old Smoke) is gone and rejected everywhere.
 pub const ITEM_CHARM: u8 = 1;
 pub const ITEM_MIRROR: u8 = 2;
-pub const ITEM_SMOKE: u8 = 3;
 
 pub const KIND_PASS: u8 = 0;
 pub const KIND_LANTERN: u8 = 4;
 
+pub const BPS_DENOM: u256 = 10000;
+// Rooms one creator may have in play at once (the owner and Fate are exempt).
+pub const MAX_LIVE_PER_CREATOR: u32 = 1;
+
+// Global rules. Every room (round) picks its own entry fee and player range
+// inside the bounds below; shop prices are basis points of the room's fee.
 #[derive(Copy, Drop, Serde, starknet::Store)]
 pub struct Config {
     pub owner: ContractAddress,
     pub fate: ContractAddress,
     pub token: ContractAddress,
     pub treasury: ContractAddress,
-    pub entry_fee: u256,
-    pub pass_base: u256,
-    pub lantern_base: u256,
-    pub charm_price: u256,
-    pub mirror_price: u256,
-    pub smoke_price: u256,
+    pub min_entry_fee: u256,
+    pub max_entry_fee: u256,
+    pub min_players_floor: u32,
+    pub max_players_cap: u32,
+    pub max_live_rounds: u32,
+    pub max_lobby_lead: u64, // start_time may be at most this many seconds ahead
+    pub pass_bps: u32, // first pass, in bps of the room fee
+    pub pass_step_bps: u32, // each further pass costs this much more
+    pub lantern_bps: u32, // flat per lantern
+    pub charm_bps: u32, // doubles per Charm bought
+    pub mirror_bps: u32, // doubles per Mirror bought
     pub max_pass_purchases: u32,
     pub max_lanterns: u32,
-    pub min_players: u32,
-    pub max_players: u32,
+    pub max_charms: u32,
+    pub max_mirrors: u32,
     pub treasury_bps: u32,
     pub challenge_seconds: u64,
     pub cancel_grace: u64,
@@ -79,6 +90,11 @@ pub struct Round {
     pub purchase_count: u32, // every Purchased and AntidoteWon event, numbered from 0
     pub game_over: bool, // set by the last finalize_epoch; the shop closes
     pub antidote_void: bool, // auction cancelled (game over or winner dead): all deposits refunded
+    // Room settings, appended so earlier field offsets stay put.
+    pub entry_fee: u256,
+    pub min_players: u32,
+    pub max_players: u32,
+    pub creator: ContractAddress,
 }
 
 #[derive(Copy, Drop, Serde, starknet::Store)]
@@ -105,14 +121,15 @@ pub struct PlayerStats {
     pub antidote_withdrawn: bool,
     pub charms_bought: u32,
     pub mirrors_bought: u32,
-    pub smokes_bought: u32,
 }
 
 #[starknet::interface]
 pub trait ICurseGame<TState> {
+    // anyone (a creator who is not owner or Fate joins as player 0 and pays the fee)
+    fn create_round(ref self: TState, start_time: u64, entry_fee: u256, min_players: u32, max_players: u32) -> u64;
     // owner
-    fn create_round(ref self: TState, start_time: u64) -> u64;
     fn set_fate(ref self: TState, fate: ContractAddress);
+    fn set_treasury(ref self: TState, treasury: ContractAddress);
     fn freeze_round(ref self: TState, round: u64);
     fn resolve_round(ref self: TState, round: u64, bundle_hash: felt252, amounts: Array<u256>);
     // players
@@ -157,6 +174,7 @@ pub trait ICurseGame<TState> {
     fn lantern_price(self: @TState, round: u64, player: ContractAddress, qty: u32) -> u256;
     fn item_price(self: @TState, round: u64, player: ContractAddress, item: u8, qty: u32) -> u256;
     fn forfeits(self: @TState) -> u256;
+    fn live_rounds(self: @TState) -> u32;
 }
 
 #[starknet::contract]
@@ -174,9 +192,9 @@ pub mod CurseGame {
     };
     use crate::erc20::{IERC20Dispatcher, IERC20DispatcherTrait};
     use super::{
-        Config, EpochInfo, ITEM_CHARM, ITEM_MIRROR, ITEM_SMOKE, KIND_LANTERN, KIND_PASS,
-        PlayerStats, Round, STATUS_CANCELLED, STATUS_FROZEN, STATUS_NONE, STATUS_OPEN,
-        STATUS_PLAYING, STATUS_RESULT, STATUS_STARTING,
+        BPS_DENOM, Config, MAX_LIVE_PER_CREATOR, EpochInfo, ITEM_CHARM, ITEM_MIRROR, KIND_LANTERN, KIND_PASS, PlayerStats,
+        Round, STATUS_CANCELLED, STATUS_FROZEN, STATUS_NONE, STATUS_OPEN, STATUS_PLAYING,
+        STATUS_RESULT, STATUS_STARTING,
     };
 
     #[storage]
@@ -188,6 +206,12 @@ pub mod CurseGame {
         players: Map<(u64, u32), ContractAddress>,
         stats: Map<(u64, ContractAddress), PlayerStats>,
         forfeits: u256, // 10% of Antidote deposits never revealed, for the treasury
+        // Rounds still in play (OPEN, STARTING or PLAYING). Incremented by
+        // create_round, decremented once when a round leaves play: in
+        // submit_result, or in cancel_round from OPEN, STARTING or PLAYING.
+        live_rounds: u32,
+        // The same count per creator, so one wallet cannot hold every room slot.
+        creator_live: Map<ContractAddress, u32>,
     }
 
     #[event]
@@ -212,7 +236,14 @@ pub mod CurseGame {
     }
 
     #[derive(Drop, starknet::Event)]
-    pub struct RoundCreated { #[key] pub round: u64, pub start_time: u64 }
+    pub struct RoundCreated {
+        #[key] pub round: u64,
+        pub start_time: u64,
+        pub creator: ContractAddress,
+        pub entry_fee: u256,
+        pub min_players: u32,
+        pub max_players: u32,
+    }
     #[derive(Drop, starknet::Event)]
     pub struct Joined { #[key] pub round: u64, pub player: ContractAddress, pub index: u32 }
     #[derive(Drop, starknet::Event)]
@@ -264,12 +295,19 @@ pub mod CurseGame {
     #[constructor]
     fn constructor(ref self: ContractState, config: Config) {
         assert(config.treasury_bps <= 10000, 'bad treasury bps');
-        assert(config.min_players >= 2, 'min players');
-        assert(config.max_players >= config.min_players, 'max players');
+        assert(config.min_players_floor >= 2, 'players floor');
+        assert(config.max_players_cap >= config.min_players_floor, 'players cap');
+        assert(config.min_entry_fee > 0, 'min entry fee');
+        assert(config.max_entry_fee >= config.min_entry_fee, 'max entry fee');
+        assert(config.max_live_rounds > 0, 'max live rounds');
+        assert(config.max_lobby_lead > 0, 'max lobby lead');
         assert(config.randomness_delay >= 11, 'delay must be >= 11');
         assert(config.antidote_commit_start < config.antidote_commit_end, 'antidote windows');
         assert(config.antidote_commit_end < config.antidote_reveal_end, 'antidote windows');
-        assert(config.challenge_seconds > 0 && config.stall_timeout > 0, 'timeouts');
+        assert(
+            config.challenge_seconds > 0 && config.cancel_grace > 0 && config.stall_timeout > 0,
+            'timeouts',
+        );
         self.config.write(config);
     }
 
@@ -319,10 +357,6 @@ pub mod CurseGame {
         out
     }
 
-    fn pass_unit(cfg: @Config, bought: u32) -> u256 {
-        *cfg.pass_base * pow2(bought)
-    }
-
     fn discounted(amount: u256, night_market: bool) -> u256 {
         if night_market {
             amount / 2
@@ -331,43 +365,36 @@ pub mod CurseGame {
         }
     }
 
-    fn passes_cost(cfg: @Config, bought: u32, qty: u32) -> u256 {
-        let mut total: u256 = 0;
-        let mut i: u32 = 0;
-        while i < qty {
-            total += pass_unit(cfg, bought + i);
-            i += 1;
+    // All prices are basis points of the room fee, with ONE integer division
+    // at the end so the server's bigint mirror rounds exactly the same way.
+
+    // Pass n (b already bought) costs fee * (pass_bps + pass_step_bps * b) / 10000.
+    // qty passes from b: fee * sum_{j<qty}(pass_bps + pass_step_bps * (b + j)) / 10000.
+    fn passes_cost(cfg: @Config, fee: u256, bought: u32, qty: u32) -> u256 {
+        let base: u256 = (*cfg.pass_bps).into();
+        let step: u256 = (*cfg.pass_step_bps).into();
+        let mut bps_sum: u256 = 0;
+        let mut j: u32 = 0;
+        while j < qty {
+            let n: u256 = (bought + j).into();
+            bps_sum += base + step * n;
+            j += 1;
         }
-        total
+        fee * bps_sum / BPS_DENOM
     }
 
-    fn lanterns_cost(cfg: @Config, lanterns_bought: u32, passes_bought: u32, qty: u32) -> u256 {
-        let floor = 2 * pass_unit(cfg, passes_bought);
-        let mut total: u256 = 0;
-        let mut i: u32 = 0;
-        while i < qty {
-            let base = *cfg.lantern_base * pow2(lanterns_bought + i);
-            total += if base > floor {
-                base
-            } else {
-                floor
-            };
-            i += 1;
-        }
-        total
+    // Lanterns are flat: fee * lantern_bps * qty / 10000.
+    fn lanterns_cost(cfg: @Config, fee: u256, qty: u32) -> u256 {
+        let bps: u256 = (*cfg.lantern_bps).into();
+        let q: u256 = qty.into();
+        fee * bps * q / BPS_DENOM
     }
 
-    // Items get pricier every time a player buys one of the same kind, like
-    // passes, so nobody can buy permanent immunity with Mirrors.
-    fn items_cost(cfg: @Config, item: u8, bought: u32, qty: u32) -> u256 {
-        let unit = item_unit(cfg, item);
-        let mut total: u256 = 0;
-        let mut i: u32 = 0;
-        while i < qty {
-            total += unit * pow2(bought + i);
-            i += 1;
-        }
-        total
+    // Charms and Mirrors double per unit of the same kind:
+    // fee * bps * (2^(b+qty) - 2^b) / 10000.
+    fn items_cost(cfg: @Config, fee: u256, item: u8, bought: u32, qty: u32) -> u256 {
+        let bps = item_bps(cfg, item);
+        fee * bps * (pow2(bought + qty) - pow2(bought)) / BPS_DENOM
     }
 
     fn items_bought(st: @PlayerStats, item: u8) -> u32 {
@@ -376,20 +403,58 @@ pub mod CurseGame {
         } else if item == ITEM_MIRROR {
             *st.mirrors_bought
         } else {
-            *st.smokes_bought
+            panic!("unknown item")
         }
     }
 
-    fn item_unit(cfg: @Config, item: u8) -> u256 {
+    fn item_cap(cfg: @Config, item: u8) -> u32 {
         if item == ITEM_CHARM {
-            *cfg.charm_price
+            *cfg.max_charms
         } else if item == ITEM_MIRROR {
-            *cfg.mirror_price
-        } else if item == ITEM_SMOKE {
-            *cfg.smoke_price
+            *cfg.max_mirrors
         } else {
             panic!("unknown item")
         }
+    }
+
+    fn item_bps(cfg: @Config, item: u8) -> u256 {
+        if item == ITEM_CHARM {
+            (*cfg.charm_bps).into()
+        } else if item == ITEM_MIRROR {
+            (*cfg.mirror_bps).into()
+        } else {
+            panic!("unknown item")
+        }
+    }
+
+    // Registers the caller as the next player of an OPEN round and pulls the
+    // room's entry fee. Used by join and by the creator's auto-join.
+    fn add_player(ref self: ContractState, round: u64, mut r: Round, caller: ContractAddress) {
+        let cfg = self.config.read();
+        assert(r.status == STATUS_OPEN, 'round not open');
+        assert(r.player_count < r.max_players, 'round full');
+        assert(get_block_timestamp() < r.start_time + cfg.cancel_grace, 'lobby closed');
+        let mut st = self.stats.read((round, caller));
+        assert(st.index_plus_one == 0, 'already joined');
+        let index = r.player_count;
+        st.index_plus_one = index + 1;
+        st.paid = r.entry_fee;
+        self.stats.write((round, caller), st);
+        self.players.write((round, index), caller);
+        r.player_count += 1;
+        r.pool += r.entry_fee;
+        self.rounds.write(round, r);
+        pull(@self, caller, r.entry_fee);
+        self.emit(Joined { round, player: caller, index });
+    }
+
+    fn leave_play(ref self: ContractState, creator: ContractAddress) {
+        let live = self.live_rounds.read();
+        assert(live > 0, 'live rounds underflow');
+        self.live_rounds.write(live - 1);
+        let mine = self.creator_live.read(creator);
+        assert(mine > 0, 'creator rooms underflow');
+        self.creator_live.write(creator, mine - 1);
     }
 
     fn block_randomness(self: @ContractState, round: u64, tag: felt252, after_block: u64) -> felt252 {
@@ -458,12 +523,34 @@ pub mod CurseGame {
 
     #[abi(embed_v0)]
     impl CurseGameImpl of super::ICurseGame<ContractState> {
-        // ---------- owner ----------
+        // ---------- rooms ----------
 
-        fn create_round(ref self: ContractState, start_time: u64) -> u64 {
+        // Anyone may open a room inside the Config bounds. A creator who is not
+        // the owner or Fate joins it at once as player 0 and pays the fee in the
+        // same call (approve the fee first). The owner and Fate create without
+        // joining (the server's automatic house room).
+        fn create_round(ref self: ContractState, start_time: u64, entry_fee: u256, min_players: u32, max_players: u32) -> u64 {
             let cfg = self.config.read();
             let caller = get_caller_address();
-            assert(caller == cfg.owner || caller == cfg.fate, 'only owner or fate');
+            let now = get_block_timestamp();
+            assert(entry_fee >= cfg.min_entry_fee, 'fee too low');
+            assert(entry_fee <= cfg.max_entry_fee, 'fee too high');
+            assert(min_players >= cfg.min_players_floor, 'min players too low');
+            assert(max_players >= min_players, 'max below min');
+            assert(max_players <= cfg.max_players_cap, 'max players too high');
+            assert(start_time >= now, 'start in the past');
+            assert(start_time <= now + cfg.max_lobby_lead, 'start too far ahead');
+            // The live room cap and the per-creator cap bind players only, so a
+            // crowd of player rooms can never lock out the house room.
+            let house = caller == cfg.owner || caller == cfg.fate;
+            let live = self.live_rounds.read();
+            let mine = self.creator_live.read(caller);
+            if !house {
+                assert(live < cfg.max_live_rounds, 'too many live rounds');
+                assert(mine < MAX_LIVE_PER_CREATOR, 'you already have a live room');
+            }
+            self.live_rounds.write(live + 1);
+            self.creator_live.write(caller, mine + 1);
             let id = self.rounds_len.read() + 1;
             self.rounds_len.write(id);
             let r = Round {
@@ -478,7 +565,7 @@ pub mod CurseGame {
                 open_epoch: 0,
                 committed: false,
                 night_market: false,
-                last_progress: get_block_timestamp(),
+                last_progress: now,
                 result_hash: 0,
                 finalize_after: 0,
                 payout_total: 0,
@@ -490,16 +577,35 @@ pub mod CurseGame {
                 purchase_count: 0,
                 game_over: false,
                 antidote_void: false,
+                entry_fee,
+                min_players,
+                max_players,
+                creator: caller,
             };
             self.rounds.write(id, r);
-            self.emit(RoundCreated { round: id, start_time });
+            self.emit(RoundCreated { round: id, start_time, creator: caller, entry_fee, min_players, max_players });
+            if !house {
+                add_player(ref self, id, r, caller);
+            }
             id
         }
+
+        // ---------- owner ----------
 
         fn set_fate(ref self: ContractState, fate: ContractAddress) {
             only_owner(@self);
             let mut cfg = self.config.read();
             cfg.fate = fate;
+            self.config.write(cfg);
+        }
+
+        // claim_treasury and claim_forfeits read the treasury when called, so a
+        // new address also receives the share of rounds that already finished.
+        fn set_treasury(ref self: ContractState, treasury: ContractAddress) {
+            only_owner(@self);
+            assert(!treasury.is_zero(), 'zero treasury');
+            let mut cfg = self.config.read();
+            cfg.treasury = treasury;
             self.config.write(cfg);
         }
 
@@ -524,24 +630,8 @@ pub mod CurseGame {
         // ---------- players ----------
 
         fn join(ref self: ContractState, round: u64) {
-            let cfg = self.config.read();
-            let mut r = load_round(@self, round);
-            assert(r.status == STATUS_OPEN, 'round not open');
-            assert(r.player_count < cfg.max_players, 'round full');
-            assert(get_block_timestamp() < r.start_time + cfg.cancel_grace, 'lobby closed');
-            let caller = get_caller_address();
-            let mut st = self.stats.read((round, caller));
-            assert(st.index_plus_one == 0, 'already joined');
-            let index = r.player_count;
-            st.index_plus_one = index + 1;
-            st.paid = cfg.entry_fee;
-            self.stats.write((round, caller), st);
-            self.players.write((round, index), caller);
-            r.player_count += 1;
-            r.pool += cfg.entry_fee;
-            self.rounds.write(round, r);
-            pull(@self, caller, cfg.entry_fee);
-            self.emit(Joined { round, player: caller, index });
+            let r = load_round(@self, round);
+            add_player(ref self, round, r, get_caller_address());
         }
 
         fn buy_passes(ref self: ContractState, round: u64, qty: u32) {
@@ -550,7 +640,7 @@ pub mod CurseGame {
             let (caller, mut st) = require_live_player(@self, round, @r);
             assert(qty > 0, 'qty');
             assert(st.passes_bought + qty <= cfg.max_pass_purchases, 'pass limit');
-            let cost = discounted(passes_cost(@cfg, st.passes_bought, qty), r.night_market);
+            let cost = discounted(passes_cost(@cfg, r.entry_fee, st.passes_bought, qty), r.night_market);
             st.passes_bought += qty;
             record_purchase(ref self, round, r, caller, st, KIND_PASS, qty, cost);
         }
@@ -561,7 +651,7 @@ pub mod CurseGame {
             let (caller, mut st) = require_live_player(@self, round, @r);
             assert(qty > 0, 'qty');
             assert(st.lanterns_bought + qty <= cfg.max_lanterns, 'lantern limit');
-            let cost = discounted(lanterns_cost(@cfg, st.lanterns_bought, st.passes_bought, qty), r.night_market);
+            let cost = discounted(lanterns_cost(@cfg, r.entry_fee, qty), r.night_market);
             st.lanterns_bought += qty;
             record_purchase(ref self, round, r, caller, st, KIND_LANTERN, qty, cost);
         }
@@ -569,15 +659,16 @@ pub mod CurseGame {
         fn buy_item(ref self: ContractState, round: u64, item: u8, qty: u32) {
             let cfg = self.config.read();
             let r = load_round(@self, round);
+            assert(item == ITEM_CHARM || item == ITEM_MIRROR, 'unknown item');
             let (caller, mut st) = require_live_player(@self, round, @r);
-            assert(qty > 0 && qty <= 10, 'qty');
-            let cost = discounted(items_cost(@cfg, item, items_bought(@st, item), qty), r.night_market);
+            assert(qty > 0, 'qty');
+            let bought = items_bought(@st, item);
+            assert(bought + qty <= item_cap(@cfg, item), 'item limit');
+            let cost = discounted(items_cost(@cfg, r.entry_fee, item, bought, qty), r.night_market);
             if item == ITEM_CHARM {
                 st.charms_bought += qty;
-            } else if item == ITEM_MIRROR {
-                st.mirrors_bought += qty;
             } else {
-                st.smokes_bought += qty;
+                st.mirrors_bought += qty;
             }
             record_purchase(ref self, round, r, caller, st, item, qty, cost);
         }
@@ -712,16 +803,21 @@ pub mod CurseGame {
         }
 
         // Anyone may cancel a round that never reached the minimum, or one where
-        // Fate stopped making progress. The owner may cancel before play starts.
+        // Fate stopped making progress. The owner may cancel before play starts,
+        // and a creator may cancel their own OPEN room while they are its only player.
         fn cancel_round(ref self: ContractState, round: u64) {
             let cfg = self.config.read();
             let mut r = load_round(@self, round);
             let now = get_block_timestamp();
             let caller = get_caller_address();
+            let prior = r.status;
             let allowed = if r.status == STATUS_OPEN {
                 // The lobby closes at start_time + cancel_grace; a round that has not
                 // started by then can be cancelled by anyone, whatever the count.
-                caller == cfg.owner || now >= r.start_time + cfg.cancel_grace
+                let sole_creator = caller == r.creator
+                    && r.player_count == 1
+                    && self.players.read((round, 0)) == caller;
+                caller == cfg.owner || now >= r.start_time + cfg.cancel_grace || sole_creator
             } else if r.status == STATUS_STARTING {
                 caller == cfg.owner || now >= r.last_progress + cfg.stall_timeout
             } else if r.status == STATUS_PLAYING {
@@ -735,6 +831,10 @@ pub mod CurseGame {
             assert(allowed, 'cannot cancel');
             r.status = STATUS_CANCELLED;
             self.rounds.write(round, r);
+            // A FROZEN round already left play through submit_result.
+            if prior == STATUS_OPEN || prior == STATUS_STARTING || prior == STATUS_PLAYING {
+                leave_play(ref self, r.creator);
+            }
             self.emit(Cancelled { round });
         }
 
@@ -756,14 +856,13 @@ pub mod CurseGame {
 
         fn start_round(ref self: ContractState, round: u64, players_hash: felt252, player_count: u32, secret_commit: felt252) {
             only_fate(@self);
-            let cfg = self.config.read();
             let mut r = load_round(@self, round);
             assert(r.status == STATUS_OPEN, 'round not open');
-            assert(r.player_count >= cfg.min_players, 'not enough players');
+            assert(r.player_count >= r.min_players, 'not enough players');
             // players_hash must cover exactly the players the contract holds.
             assert(player_count == r.player_count, 'player count changed');
             assert(secret_commit != 0, 'missing secret commit');
-            assert(get_block_timestamp() >= r.start_time || r.player_count == cfg.max_players, 'too early');
+            assert(get_block_timestamp() >= r.start_time || r.player_count == r.max_players, 'too early');
             r.status = STATUS_STARTING;
             r.setup_block = get_block_number();
             r.players_hash = players_hash;
@@ -864,6 +963,9 @@ pub mod CurseGame {
             if !r.antidote_settled {
                 void_antidote(ref r);
             }
+            // PLAYING to RESULT: the round leaves play here and only here
+            // (resolve_round later goes FROZEN to RESULT and must not count again).
+            leave_play(ref self, r.creator);
             store_payouts(ref self, round, r, bundle_hash, amounts, get_block_timestamp() + cfg.challenge_seconds);
         }
 
@@ -904,26 +1006,34 @@ pub mod CurseGame {
             self.stats.read((round, player))
         }
 
+        // Price views quote with the round's own fee and night market. They do
+        // not check caps; item_price panics on an unknown item (including 3).
         fn pass_price(self: @ContractState, round: u64, player: ContractAddress, qty: u32) -> u256 {
             let cfg = self.config.read();
+            let r = self.rounds.read(round);
             let st = self.stats.read((round, player));
-            discounted(passes_cost(@cfg, st.passes_bought, qty), self.rounds.read(round).night_market)
+            discounted(passes_cost(@cfg, r.entry_fee, st.passes_bought, qty), r.night_market)
         }
 
         fn lantern_price(self: @ContractState, round: u64, player: ContractAddress, qty: u32) -> u256 {
             let cfg = self.config.read();
-            let st = self.stats.read((round, player));
-            discounted(lanterns_cost(@cfg, st.lanterns_bought, st.passes_bought, qty), self.rounds.read(round).night_market)
+            let r = self.rounds.read(round);
+            discounted(lanterns_cost(@cfg, r.entry_fee, qty), r.night_market)
         }
 
         fn item_price(self: @ContractState, round: u64, player: ContractAddress, item: u8, qty: u32) -> u256 {
             let cfg = self.config.read();
+            let r = self.rounds.read(round);
             let st = self.stats.read((round, player));
-            discounted(items_cost(@cfg, item, items_bought(@st, item), qty), self.rounds.read(round).night_market)
+            discounted(items_cost(@cfg, r.entry_fee, item, items_bought(@st, item), qty), r.night_market)
         }
 
         fn forfeits(self: @ContractState) -> u256 {
             self.forfeits.read()
+        }
+
+        fn live_rounds(self: @ContractState) -> u32 {
+            self.live_rounds.read()
         }
     }
 }

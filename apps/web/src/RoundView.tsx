@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useState } from 'react';
-import type { Action, ActiveEvent, PrivateNote, ItemKind } from '@curse/engine';
+import type { Action, ActiveEvent, PrivateNote, ItemKind, GameConfig } from '@curse/engine';
 import { verifyBundle } from '@curse/engine';
 import type { RevealBundle } from '@curse/engine';
-import { api, fmtStrk, fmtSeconds } from './api.ts';
+import { api, fmtStrk, fmtSeconds, passQuote } from './api.ts';
 import type { Info, PrivateSnapshot, PublicSnapshot } from './api.ts';
 import { signAction } from './wallet.ts';
 import type { BuyKind, Wallet } from './wallet.ts';
@@ -21,7 +21,7 @@ function useNow(ms: number): number {
   return now;
 }
 
-// Will the list for the next epoch be hidden? Then Smoke and haunts cannot work.
+// Will the list for the next epoch be hidden? Then a haunt cannot work.
 function nextListHidden(g: NonNullable<PublicSnapshot['game']>): boolean {
   const next = g.epoch + 1;
   const fogNext = (g.event?.kind === 'fog' && g.event.endEpoch >= next) || (g.upcomingEvent?.kind === 'fog' && g.upcomingEvent.startEpoch === next);
@@ -48,12 +48,17 @@ const EVENT_TEXT: Record<ActiveEvent['kind'], { name: string; text: string }> = 
   freePassage: { name: 'Free Passage', text: 'Passing does not use up your passes.' },
 };
 
-const ITEM_TEXT: Record<ItemKind, { name: string; text: string; glyph: string }> = {
-  charm: { name: 'Charm', text: 'No curse can land on you this epoch: not by a pass, a split or a new curse.', glyph: '✦' },
-  mirror: { name: 'Mirror', text: 'The next curse passed to you within 6 epochs bounces back to the sender.', glyph: '◈' },
-  smoke: { name: 'Smoke', text: 'Adds 3 innocent names to the next list. Returned if the list is hidden.', glyph: '☁' },
-  antidote: { name: 'Antidote', text: 'If you hold a curse right now, it leaves you for a random villager.', glyph: '⚗' },
-};
+const ITEM_KINDS: ItemKind[] = ['charm', 'mirror', 'antidote'];
+
+// Item texts follow the config, so they stay true if the epochs change.
+function itemText(c: GameConfig): Record<ItemKind, { name: string; text: string; glyph: string }> {
+  const ep = (n: number) => `${n} epoch${n === 1 ? '' : 's'}`;
+  return {
+    charm: { name: 'Charm', text: `A ward for ${ep(c.charmEpochs)}: no new curse, split, Whirlwind or Antidote can land on you. A pass still can. If every clean villager is warded, the round's last curse or a curse sent off by the Antidote may still land on you.`, glyph: '✦' },
+    mirror: { name: 'Mirror', text: `The next curse passed to you within ${ep(c.mirrorEpochs)} bounces back to the sender, and you learn who sent it.`, glyph: '◈' },
+    antidote: { name: 'Antidote', text: 'If you hold a curse, it leaves you for a random villager. You learn whether you held one, and nothing can land on you for the rest of that epoch and the next one, passes included.', glyph: '⚗' },
+  };
+}
 
 export function RoundView(props: {
   info: Info;
@@ -158,6 +163,7 @@ function RoundHeader({ snap, info, wallet, toast, refresh }: { snap: PublicSnaps
   const left = snap.epochEndsAt - now;
   const pct = Math.max(0, Math.min(100, (left / snap.epochMs) * 100));
   const resolving = snap.phase === 'resolving' || left <= 0;
+  const darkCurses = Math.min(info.config.darknessCurses, Math.max(1, g.survivors - 1));
   return (
     <div className={`round-head ${resolving ? 'resolving' : ''}`}>
       <Ring pct={resolving ? 1 : pct / 100} tone={pct < 25 || resolving ? 'red' : 'gold'}>
@@ -167,6 +173,7 @@ function RoundHeader({ snap, info, wallet, toast, refresh }: { snap: PublicSnaps
       <div className="rh-main">
         <div className="rh-title">
           <span className="round-no">Round {snap.roundId}</span>
+          {snap.chain?.entryFee && <span className="chip" title="This room's entry fee and size">{fmtStrk(snap.chain.entryFee, 3)} STRK seat · {snap.chain.minPlayers} to {snap.chain.maxPlayers} players</span>}
           {g.darkness && <span className="chip red">Darkness</span>}
         </div>
         <div className="timer-text" aria-live="polite">{resolving ? 'Fate is drawing the next list...' : <><b>{fmtDuration(left)}</b> left to act this epoch</>}</div>
@@ -179,7 +186,7 @@ function RoundHeader({ snap, info, wallet, toast, refresh }: { snap: PublicSnaps
       </div>
       {(g.event || g.upcomingEvent || g.darkness) && (
         <div className="event-row">
-          {g.darkness && <span className="event dark"><Icon name="moon" size={16} /> <b>Darkness.</b> The list is gone and fuses burn faster.</span>}
+          {g.darkness && <span className="event dark"><Icon name="moon" size={16} /> <b>Darkness.</b> The list is gone, fuses burn faster and at least {darkCurses} curse{darkCurses === 1 ? '' : 's'} stay in play.</span>}
           {g.event && <span className={`event active ev-${g.event.kind}`}><Icon name="flame" size={16} /> <b>{EVENT_TEXT[g.event.kind].name}.</b> {EVENT_TEXT[g.event.kind].text} Until epoch {g.event.endEpoch}.</span>}
           {g.upcomingEvent && <span className="event soon"><Icon name="hourglass" size={16} /> Next epoch: <b>{EVENT_TEXT[g.upcomingEvent.kind].name}.</b> {EVENT_TEXT[g.upcomingEvent.kind].text}</span>}
         </div>
@@ -360,7 +367,16 @@ function AlivePanel(props: {
   const itemsHave = (k: ItemKind) => v.items[k] + credited(k);
   const lanternsLeft = v.lanterns + credited('lantern') - me.pending.filter((a) => a.t === 'lantern').length;
   const passesHave = v.passes + credited('pass');
-  const hiddenNext = nextListHidden(g);
+  const cfg = info.config;
+  const ITEM_TEXT = itemText(cfg);
+  // Bought counts for the caps: the contract's count, or the engine's plus pending credits, whichever is ahead.
+  const oc = me.onchain;
+  const passesBought = v.passesBought + credited('pass');
+  const lanternsBought = v.lanternsBought + credited('lantern');
+  const charmsBought = Math.max(oc?.charmsBought ?? 0, v.charmsBought + credited('charm'));
+  const mirrorsBought = Math.max(oc?.mirrorsBought ?? 0, v.mirrorsBought + credited('mirror'));
+  const feeWei = snap.chain?.entryFee ? BigInt(snap.chain.entryFee) : null;
+  const pct = (bps: number) => `${+(bps / 100).toFixed(2)}%`;
 
   return (
     <>
@@ -419,37 +435,40 @@ function AlivePanel(props: {
             Lantern ({Math.max(0, lanternsLeft)})
           </button>
         </div>
-        <p className="muted small">Right: you take one of their passes. Wrong: you pay them one. They only see their pass count change.</p>
+        <p className="muted small">Right: you take one of their passes. Wrong: your staked pass is burned and nobody gets it. The target is never told.</p>
       </div>
 
       <div className="panel">
         <h3><Icon name="shield" /> Items</h3>
         <div className="items">
-          {(Object.keys(ITEM_TEXT) as ItemKind[]).map((k) => (
+          {ITEM_KINDS.map((k) => (
             <div key={k} className="item">
               <span className="glyph">{ITEM_TEXT[k].glyph}</span>
               <div className="item-text">
                 <b>{ITEM_TEXT[k].name}</b> <span className="muted">x{itemsHave(k)}</span>
-                <span className="muted small">{k === 'smoke' && hiddenNext ? 'The next list is hidden: Smoke would do nothing now.' : ITEM_TEXT[k].text}</span>
+                <span className="muted small">{ITEM_TEXT[k].text}</span>
               </div>
-              <button className="ghost-btn small" disabled={locked || itemsHave(k) < 1 || (k === 'smoke' && hiddenNext) || me.pending.some((a) => a.t === 'useItem' && a.item === k)} onClick={() => send({ t: 'useItem', p: myIndex, item: k }, `${ITEM_TEXT[k].name} will take effect this epoch.`)}>Use</button>
+              <button className="ghost-btn small" disabled={locked || itemsHave(k) < 1 || me.pending.some((a) => a.t === 'useItem' && a.item === k)} onClick={() => send({ t: 'useItem', p: myIndex, item: k }, `${ITEM_TEXT[k].name} will take effect this epoch.`)}>Use</button>
             </div>
           ))}
         </div>
-        {v.charmActive && <p className="small gold">Charm active.</p>}
-        {v.mirrorArmedUntil !== null && <p className="small gold">Mirror armed until epoch {v.mirrorArmedUntil}.</p>}
+        {v.charmUntil !== null && <p className="small gold">Charm ward active through epoch {v.charmUntil}. Passes can still reach you.</p>}
+        {v.mirrorArmedUntil !== null && <p className="small gold">Mirror armed through epoch {v.mirrorArmedUntil}.</p>}
+        {v.shieldActive && <p className="small gold">Antidote shield: nothing can land on you this epoch, passes included.</p>}
       </div>
 
       <div className="panel shop">
         <h3><Icon name="coin" /> Market {night && <span className="chip gold">half price</span>}</h3>
         <div className="shop-grid">
-          <ShopRow label="Pass" sub={`${v.passesBought + credited('pass')}/${info.config.maxPassPurchases} bought`} price={me.prices?.passes} disabled={locked || v.passesBought + credited('pass') >= info.config.maxPassPurchases} onBuy={() => buy('pass')} />
-          <ShopRow label="Lantern" sub={`${v.lanternsBought + credited('lantern')}/${info.config.maxLanterns} bought`} price={me.prices?.lantern} disabled={locked || v.lanternsBought + credited('lantern') >= info.config.maxLanterns} onBuy={() => buy('lantern')} />
-          <ShopRow label="Charm" price={me.prices?.charm} disabled={locked} onBuy={() => buy('charm')} />
-          <ShopRow label="Mirror" price={me.prices?.mirror} disabled={locked} onBuy={() => buy('mirror')} />
-          <ShopRow label="Smoke" price={me.prices?.smoke} disabled={locked} onBuy={() => buy('smoke')} />
+          <ShopRow label="Pass" bought={passesBought} cap={cfg.maxPassPurchases} price={passQuote(me.prices)} locked={locked} onBuy={() => buy('pass')} />
+          <ShopRow label="Lantern" bought={lanternsBought} cap={cfg.maxLanterns} price={me.prices?.lantern} locked={locked} onBuy={() => buy('lantern')} />
+          <ShopRow label="Charm" bought={charmsBought} cap={cfg.maxCharms} price={me.prices?.charm} locked={locked} onBuy={() => buy('charm')} />
+          <ShopRow label="Mirror" bought={mirrorsBought} cap={cfg.maxMirrors} price={me.prices?.mirror} locked={locked} onBuy={() => buy('mirror')} />
         </div>
-        <p className="muted small">Every price doubles each time you buy that kind. Every STRK spent goes into the pot. The market shuts while Fate resolves an epoch.</p>
+        <p className="muted small">
+          Prices scale with this room's entry fee{feeWei ? ` of ${fmtStrk(feeWei, 3)} STRK` : ''}: a pass starts at {pct(cfg.passBps)} of it and each one after costs {pct(cfg.passStepBps)} more, the lantern stays at {pct(cfg.lanternBps)}, and the second Charm or Mirror costs double the first.
+          {' '}Every STRK spent goes into the pot. The market shuts while Fate resolves an epoch.
+        </p>
       </div>
 
       <AntidoteMoney info={info} snap={snap} me={me} wallet={props.wallet} toast={props.toast} refresh={props.refreshMe} alive />
@@ -473,14 +492,15 @@ function AlivePanel(props: {
   );
 }
 
-function ShopRow({ label, sub, price, onBuy, disabled }: { label: string; sub?: string; price?: string; onBuy: () => void; disabled?: boolean }) {
+function ShopRow({ label, bought, cap, price, onBuy, locked }: { label: string; bought: number; cap: number; price?: string; onBuy: () => void; locked: boolean }) {
+  const full = bought >= cap;
   return (
-    <div className="shop-row">
+    <div className={`shop-row ${full ? 'capped' : ''}`}>
       <div>
         <b>{label}</b>
-        {sub && <span className="muted small"> {sub}</span>}
+        <span className="muted small"> {Math.min(bought, cap)}/{cap} bought</span>
       </div>
-      <button className="ghost-btn small" disabled={disabled || !price} onClick={onBuy}>{price ? `${fmtStrk(price)} STRK` : '...'}</button>
+      <button className="ghost-btn small" disabled={locked || full || !price} onClick={onBuy}>{full ? 'Sold out' : price ? `${fmtStrk(price, 3)} STRK` : '...'}</button>
     </div>
   );
 }
@@ -514,8 +534,10 @@ function GhostPanel(props: { snap: PublicSnapshot; me: PrivateSnapshot; myIndex:
 function AntidoteMoney(props: { info: Info; snap: PublicSnapshot; me: PrivateSnapshot; wallet: Wallet; toast: ToastFn; refresh: () => Promise<void>; alive?: boolean }) {
   const { info, snap, me, wallet, toast, refresh } = props;
   const now = useNow(1000) / 1000;
-  const [bid, setBid] = useState('5');
-  const [deposit, setDeposit] = useState('10');
+  // Defaults scale with the room's fee: bid half of it, deposit all of it.
+  const roomFee = snap.chain?.entryFee ? Number(BigInt(snap.chain.entryFee) / 10n ** 15n) / 1000 : 0;
+  const [bid, setBid] = useState(() => (roomFee > 0 ? String(Math.max(0.001, Math.round(roomFee * 500) / 1000)) : '1'));
+  const [deposit, setDeposit] = useState(() => (roomFee > 0 ? String(Math.max(0.001, roomFee)) : '2'));
   const c = snap.chain;
   if (!c || !c.openTime) return null;
   const t = info.timing;
@@ -551,14 +573,14 @@ function AntidoteMoney(props: { info: Info; snap: PublicSnapshot; me: PrivateSna
       {now >= from && now < to && !committed && (
         wallet.kind === 'dev' ? (
           <div className="row">
-            <input className="input" type="number" min="0.1" step="0.1" value={bid} onChange={(e) => setBid(e.target.value)} aria-label="bid in STRK" />
+            <input className="input" type="number" min="0.001" step="any" value={bid} onChange={(e) => setBid(e.target.value)} aria-label="bid in STRK" />
             <button className="btn" onClick={() => call('Bidding...', 'Bid placed.', () => wallet.antidoteBid(snap.roundId, Number(bid), Number(bid)))}>Bid</button>
           </div>
         ) : (
           <>
             <div className="row">
-              <label className="small">Bid <input className="input narrow" type="number" min="0.1" step="0.1" value={bid} onChange={(e) => setBid(e.target.value)} /></label>
-              <label className="small">Deposit <input className="input narrow" type="number" min="0.1" step="0.1" value={deposit} onChange={(e) => setDeposit(e.target.value)} /></label>
+              <label className="small">Bid <input className="input narrow" type="number" min="0.001" step="any" value={bid} onChange={(e) => setBid(e.target.value)} /></label>
+              <label className="small">Deposit <input className="input narrow" type="number" min="0.001" step="any" value={deposit} onChange={(e) => setDeposit(e.target.value)} /></label>
               <button className="btn" disabled={!(Number(bid) > 0) || Number(deposit) < Number(bid)} onClick={() => call('Confirm in your wallet', 'Bid sealed. Come back to reveal it.', () => wallet.antidoteBid(snap.roundId, Number(bid), Number(deposit)))}>Seal bid</button>
             </div>
             <p className="muted small">The deposit is public, the bid is not: deposit more than you bid to hide it. Bidding closes in {fmtSeconds(to - now)}. The bid is saved in this browser only.</p>
@@ -583,23 +605,25 @@ function AntidoteMoney(props: { info: Info; snap: PublicSnapshot; me: PrivateSna
 function noteText(n: PrivateNote, name: (i: number) => string): { text: string; tone: string } | null {
   switch (n.t) {
     case 'lantern': return { text: `Lantern on ${name(n.target)}: ${n.holds ? 'cursed' : 'clean'}.`, tone: n.holds ? 'bad' : 'good' };
-    case 'accusation': return n.correct ? { text: `You were right about ${name(n.target)}. You took one of their passes.`, tone: 'good' } : { text: `${name(n.target)} was clean. You paid them a pass.`, tone: 'bad' };
+    case 'accusation': return n.correct ? { text: `You were right about ${name(n.target)}. You took one of their passes.`, tone: 'good' } : { text: `${name(n.target)} was clean. Your staked pass is burned.`, tone: 'bad' };
     case 'passesChanged':
-      if (n.reason === 'accused') return n.delta < 0 ? { text: 'Someone accused you, and they were right. You lost a pass.', tone: 'bad' } : { text: 'Someone accused you wrongly. You gained a pass.', tone: 'good' };
+      if (n.reason === 'accused') return n.delta < 0 ? { text: 'Someone accused you, and they were right. You lost a pass.', tone: 'bad' } : null;
       if (n.reason === 'darkness') return { text: 'Darkness fell. You gained a pass.', tone: 'info' };
       if (n.reason === 'seer') return { text: 'Your sight returns: one free lantern.', tone: 'good' };
       return { text: 'A purchase arrived.', tone: 'info' };
-    case 'mirrorUsed': return { text: 'Your mirror shattered. Something was sent your way and bounced back.', tone: 'bad' };
-    case 'antidoteUsed': return { text: 'You drank the antidote. If a curse was on you, it has moved on.', tone: 'info' };
+    case 'mirrorUsed': return { text: `Your mirror shattered: ${name(n.from)} passed you a curse and it bounced back to them.`, tone: 'bad' };
+    case 'antidoteUsed': return n.held ? { text: 'You drank the Antidote. You held a curse, and it has moved on. You are shielded through the end of this epoch.', tone: 'good' } : { text: 'You drank the Antidote. You were clean. You are shielded through the end of this epoch.', tone: 'info' };
     case 'carrierSaved': return { text: 'A curse burned out on you and you lived. Your carrier protection is spent.', tone: 'good' };
-    case 'itemReturned': return { text: 'The list was hidden, so your Smoke came back.', tone: 'info' };
     case 'prediction': return { text: `Your prediction on ${name(n.target)} was ${n.correct ? 'right' : 'wrong'}.`, tone: n.correct ? 'good' : 'info' };
     case 'rejected': return { text: `Your ${n.action} was not applied: ${n.reason}.`, tone: 'bad' };
   }
 }
 
 function NotesPanel({ me, name }: { me: PrivateSnapshot; name: (i: number) => string }) {
-  const items = [...me.notes].reverse().map((n, i) => ({ key: i, epoch: n.epoch, ...noteText(n.note, name)! })).filter((x) => x.text);
+  const items = [...me.notes].reverse().flatMap((n, i) => {
+    const t = noteText(n.note, name);
+    return t ? [{ key: i, epoch: n.epoch, ...t }] : [];
+  });
   return (
     <div className="panel notes">
       <h3><Icon name="eye" /> Only you can see this</h3>
@@ -627,6 +651,19 @@ function Gathering(props: { info: Info; snap: PublicSnapshot; wallet: Wallet | n
   const c = snap.chain;
   const startsIn = c ? c.startTime * 1000 - now : 0;
   const filled = c ? Math.min(1, c.players.length / Math.max(1, c.minPlayers)) : 0;
+  const same = (a: string | undefined, b: string | undefined) => {
+    try {
+      return !!a && !!b && BigInt(a) === BigInt(b);
+    } catch {
+      return false;
+    }
+  };
+  const creatorIdx = c?.creator ? c.players.findIndex((a) => same(a, c.creator)) : -1;
+  const isCreator = !!props.wallet && same(c?.creator, props.wallet.address);
+  const full = !!c && c.players.length >= c.maxPlayers;
+  // The creator may cancel their own room while it is open and they are alone in it.
+  // Like the contract: the one player must be this wallet (house wallets never take a seat).
+  const canCancelOwn = isCreator && c?.status === 'open' && c.players.length === 1 && same(c.players[0], props.wallet?.address) && !!props.wallet?.cancelRound;
   return (
     <div className="gathering">
       <div className="summon">
@@ -643,16 +680,34 @@ function Gathering(props: { info: Info; snap: PublicSnapshot; wallet: Wallet | n
       </div>
       <p className="eyebrow">Round {snap.roundId}</p>
       <h1>The village is gathering</h1>
-      <p className="lede">{c && c.players.length < c.minPlayers ? `The curse needs ${c.minPlayers - c.players.length} more souls before it can be drawn. It starts as soon as they arrive.` : startsIn > 0 ? `The curses are drawn in ${fmtDuration(startsIn)}.` : 'The curses are being drawn.'}</p>
+      {c && (
+        <div className="hero-ticker room-terms">
+          <span><Icon name="coin" size={16} /> {fmtStrk(c.entryFee, 3)} STRK a seat</span>
+          <span><Icon name="people" size={16} /> {c.minPlayers} to {c.maxPlayers} players</span>
+          <span><Icon name="crown" size={16} /> {fmtStrk(c.pool, 2)} STRK pot</span>
+          {creatorIdx >= 0 && <span><Icon name="flame" size={16} /> Opened by {isCreator ? 'you' : villageName(c.players[creatorIdx], creatorIdx)}</span>}
+        </div>
+      )}
+      <p className="lede">
+        {c && c.players.length < c.minPlayers
+          ? `The curse needs ${c.minPlayers - c.players.length} more soul${c.minPlayers - c.players.length === 1 ? '' : 's'} before it can be drawn. ${startsIn > 0 ? `Even then, not before ${fmtDuration(startsIn)} from now.` : 'It starts as soon as they arrive.'}`
+          : startsIn > 0 ? `The curses are drawn in ${fmtDuration(startsIn)}.` : 'The curses are being drawn.'}
+      </p>
       {c && info.mode === 'starknet' && c.players.length < c.minPlayers && <p className="muted small">If the lobby is not full {fmtSeconds(info.timing.cancelGrace)} after its start time, it closes and every entry fee can be taken back.</p>}
       <StallNotice snap={snap} info={info} wallet={props.wallet} toast={props.toast} refresh={props.refreshMe} />
       {snap.phase === 'starting' && <p className="gold">Drawing the curses from a block hash nobody could know in advance...</p>}
       {myIndex < 0 ? (
-        snap.phase === 'lobby' && <button className="btn big glow" onClick={props.onJoin}><Icon name="flame" /> Join for {info.config.entryFee} STRK</button>
+        snap.phase === 'lobby' && (full ? <p className="muted">This room is full.</p> : <button className="btn big glow" onClick={props.onJoin} disabled={!c}><Icon name="flame" /> Join for {c ? fmtStrk(c.entryFee, 3) : '...'} STRK</button>)
       ) : props.signedIn ? (
         <p className="good-text"><Icon name="check" size={16} /> You are in. Keep this tab open, or come back when it starts.</p>
       ) : (
         <button className="btn big glow" onClick={props.onSignIn}>Sign in to play</button>
+      )}
+      {canCancelOwn && (
+        <p className="small muted">
+          Nobody else has joined yet. You can close your room and take your fee back.{' '}
+          <button className="ghost-btn small" onClick={() => walletCall(props.toast, props.refreshMe, 'Confirm in your wallet', 'Room cancelled. Claim your refund.', () => props.wallet!.cancelRound!(snap.roundId))}>Cancel my room</button>
+        </p>
       )}
       <div className="arrivals">
         {(c?.players ?? []).map((a, i) => (

@@ -52,6 +52,20 @@ export class Store {
     for (const id of this.latest.keys()) this.flush(id);
   }
 
+  // Ids of every round saved in this data dir.
+  roundIds(): string[] {
+    const out: string[] = [];
+    for (const f of fs.readdirSync(this.dir)) {
+      const m = /^round-([0-9a-zA-Z_-]+)\.json$/.exec(f);
+      if (m) out.push(m[1]);
+    }
+    return out;
+  }
+
+  has(id: string): boolean {
+    return fs.existsSync(this.file(id));
+  }
+
   // Local mode keeps the chain in memory, so saved rounds from an earlier run no longer match it.
   clearRounds(): void {
     for (const f of fs.readdirSync(this.dir)) if (/^round-.*\.json(\.tmp)?$/.test(f)) fs.unlinkSync(path.join(this.dir, f));

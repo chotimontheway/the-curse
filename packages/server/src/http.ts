@@ -13,11 +13,16 @@ export interface AppContext {
   runners: Map<string, RoundRunner>;
   info: Record<string, unknown>;
   staticDir: string | null;
+  // Starknet: finds or creates the runner of a round the server has not
+  // listed yet (a room just created from the web). Throttled by the caller.
+  findRunner?: (id: string) => Promise<RoundRunner | null>;
   dev: {
     join(roundId: string, player: string): number;
     buy(roundId: string, player: string, kind: string, qty: number): unknown;
     antidote(roundId: string, player: string, amount: number): void;
     newRound(): Promise<string>;
+    // Creates a room and seats the creator as player 0 (fee paid).
+    createRoom(o: { player: string; entryFee: string; minPlayers: number; maxPlayers: number; startInSeconds?: number }): Promise<string>;
   } | null;
 }
 
@@ -64,8 +69,8 @@ const MIME: Record<string, string> = {
 };
 
 export function createServer(ctx: AppContext): http.Server {
-  const runner = (id: string) => {
-    const r = ctx.runners.get(id);
+  const runner = async (id: string) => {
+    const r = ctx.runners.get(id) ?? (ctx.findRunner ? await ctx.findRunner(id).catch(() => null) : null);
     if (!r) throw new HttpError(404, 'no such round');
     return r;
   };
@@ -104,13 +109,17 @@ export function createServer(ctx: AppContext): http.Server {
             pool: snap.chain?.pool,
             survivors: snap.game?.survivors ?? null,
             epoch: snap.game?.epoch ?? null,
+            entryFee: snap.chain?.entryFee, // wei string
+            creator: snap.chain?.creator,
+            // Who sits in a gathering room, so the lobby never offers Join to a seated wallet.
+            seated: r.phase === 'lobby' ? (snap.chain?.players ?? []) : undefined,
           };
         });
         return json(res, 200, list.sort((a, b) => Number(b.id) - Number(a.id)));
       }
 
       if (parts[1] === 'rounds' && parts[2]) {
-        const r = runner(parts[2]);
+        const r = await runner(parts[2]);
         const sub = parts[3];
         if (req.method === 'GET' && !sub) return json(res, 200, r.publicSnapshot());
         if (req.method === 'GET' && sub === 'stream') {
@@ -157,7 +166,18 @@ export function createServer(ctx: AppContext): http.Server {
         if (!ctx.dev) throw new HttpError(404, 'dev routes exist only in local mode');
         const body = req.method === 'POST' ? await readBody(req) : {};
         if (parts[2] === 'new-round' && req.method === 'POST') return json(res, 200, { id: await ctx.dev.newRound() });
-        const r = runner(String(body.roundId));
+        if (parts[2] === 'create-room' && req.method === 'POST') {
+          if (!body.player) throw new HttpError(400, 'missing player');
+          if (typeof body.entryFee !== 'string' && typeof body.entryFee !== 'number') throw new HttpError(400, 'entryFee must be a STRK string');
+          const minPlayers = Number(body.minPlayers);
+          const maxPlayers = Number(body.maxPlayers);
+          if (!Number.isInteger(minPlayers) || !Number.isInteger(maxPlayers)) throw new HttpError(400, 'minPlayers and maxPlayers must be integers');
+          const startInSeconds = body.startInSeconds === undefined || body.startInSeconds === null ? undefined : Number(body.startInSeconds);
+          if (startInSeconds !== undefined && (!Number.isInteger(startInSeconds) || startInSeconds < 0)) throw new HttpError(400, 'startInSeconds must be a whole number of seconds');
+          const id = await ctx.dev.createRoom({ player: normalizeAddress(String(body.player)), entryFee: String(body.entryFee), minPlayers, maxPlayers, startInSeconds });
+          return json(res, 200, { id, roundId: id, index: 0 });
+        }
+        const r = await runner(String(body.roundId));
         if (parts[2] === 'join') return json(res, 200, { index: ctx.dev.join(r.roundId, normalizeAddress(body.player)) });
         const player = authRead(r, body);
         if (parts[2] === 'buy') return json(res, 200, ctx.dev.buy(r.roundId, player, String(body.kind), Number(body.qty)));

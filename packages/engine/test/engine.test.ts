@@ -108,17 +108,17 @@ test('incubation: a curse that just moved cannot move next epoch', () => {
   assert.ok(!holdsCurse(s, t1), 'free to move after incubation');
 });
 
-test('charm redirects, mirror bounces back', () => {
+test('a charm does not stop a pass, a mirror bounces it back and names the sender', () => {
   const s = fresh(60);
   oneCurse(s, 0);
-  const [a, b, c] = s.players[0].cards;
+  const [a] = s.players[0].cards;
   s.players[a].items.charm = 1;
   const out = nextState(s, [
     { t: 'useItem', p: a, item: 'charm' },
     { t: 'pass', p: 0, target: a },
   ], R(0), cfg, O).state;
-  assert.ok(!holdsCurse(out, a), 'charmed player cannot receive');
-  assert.ok(holdsCurse(out, b) || holdsCurse(out, c), 'falls to another card');
+  assert.ok(holdsCurse(out, a), 'a pass reaches a charmed player');
+  assert.equal(out.players[a].charmUntil, cfg.charmEpochs - 1, 'the charm wards for charmEpochs');
 
   const s2 = fresh(60);
   oneCurse(s2, 0);
@@ -129,10 +129,11 @@ test('charm redirects, mirror bounces back', () => {
   r1.players[0].cards = [m, ...r1.players[0].cards.filter((x) => x !== m)].slice(0, 3);
   const r2 = nextState(r1, [{ t: 'pass', p: 0, target: m }], R(1), cfg, O);
   assert.ok(holdsCurse(r2.state, 0), 'mirror bounced the curse back');
-  assert.ok(r2.privateNotes[m].some((n) => n.t === 'mirrorUsed'));
+  assert.deepEqual(r2.privateNotes[m].find((n) => n.t === 'mirrorUsed'), { t: 'mirrorUsed', from: 0 });
+  assert.equal(r1.players[m].mirrorUntil, cfg.mirrorEpochs - 1, 'the mirror is armed for mirrorEpochs');
 });
 
-test('accusation moves one pass in the right direction', () => {
+test('a right accusation takes a pass, a wrong one burns the stake', () => {
   const s = fresh(60);
   oneCurse(s, 7);
   const out = nextState(s, [
@@ -143,7 +144,8 @@ test('accusation moves one pass in the right direction', () => {
   assert.equal(st.players[1].passes, cfg.freePasses + 1);
   assert.equal(st.players[1].hunterPoints, 1);
   assert.equal(st.players[2].passes, cfg.freePasses - 1);
-  assert.equal(st.players[8].passes, cfg.freePasses + 1);
+  assert.equal(st.players[8].passes, cfg.freePasses, 'the wrongly accused gains nothing');
+  assert.equal(out.privateNotes[8], undefined, 'and is not told');
   // player 7 was accused correctly by player 1
   assert.equal(st.players[7].passes, cfg.freePasses - 1);
   assert.deepEqual(out.privateNotes[1].find((n) => n.t === 'accusation'), { t: 'accusation', target: 7, correct: true });
@@ -176,6 +178,71 @@ test('antidote lifts the curse off the drinker without changing the curse count'
   assert.equal(c.fuse, 100000 - cfg.epochSeconds, 'fuse unchanged by the cure');
   assert.equal(out.publicLog.cursesActive, 1, 'the public counter does not move');
   assert.equal(out.state.players[3].items.antidote, 0);
+  assert.deepEqual(out.privateNotes[3], [{ t: 'antidoteUsed', held: true }]);
+
+  const clean = fresh(20);
+  oneCurse(clean, 5);
+  clean.players[3].items.antidote = 1;
+  const r = nextState(clean, [{ t: 'useItem', p: 3, item: 'antidote' }], R(0), cfg, O);
+  assert.deepEqual(r.privateNotes[3], [{ t: 'antidoteUsed', held: false }], 'a clean drinker learns it');
+});
+
+test('the antidote shields the drinker for the rest of that epoch and the next one', () => {
+  const s = fresh(20);
+  oneCurse(s, 0);
+  const [a, b, c] = s.players[0].cards;
+  s.players[a].items.antidote = 1;
+  const out = nextState(s, [
+    { t: 'useItem', p: a, item: 'antidote' },
+    { t: 'pass', p: 0, target: a },
+  ], R(0), cfg, O).state;
+  assert.ok(!holdsCurse(out, a), 'a shielded player cannot receive a pass');
+  assert.ok(holdsCurse(out, b) || holdsCurse(out, c), 'the pass falls to another card');
+  assert.equal(privateView(out, a).shieldActive, true, 'the shield covers the next open epoch');
+  const later = nextState(out, [], R(1), cfg, O).state;
+  assert.equal(privateView(later, a).shieldActive, false, 'and then ends');
+});
+
+test('wards hold when every open spot is warded, and a shield is never passed', () => {
+  // Darkness top-up: both clean players are charmed, so no extra curse lands.
+  const dc = withConfig({ eventsEnabled: false, darknessAt: 3 });
+  const s = createRound('w', ['0x1', '0x2', '0x3'], '0xseed', dc, 'sec');
+  s.curses = [{ id: 0, holder: 0, fuse: 99999, lastMoveEpoch: 0, unmovedEpochs: 0 }];
+  s.nextCurseId = 1;
+  s.players[1].charmUntil = 5;
+  s.players[2].charmUntil = 5;
+  const out = nextState(s, [], R(0), dc, O).state;
+  assert.ok(out.darkness, 'darkness fell');
+  assert.deepEqual(out.curses.map((c) => c.holder), [0], 'charmed players get no top-up curse');
+
+  // The round's last curse explodes: it may land on a charmed player, never a shielded one.
+  for (let k = 0; k < 10; k++) {
+    const t = createRound('w2', ['0x1', '0x2', '0x3', '0x4'], '0xseed', dc, 'sec');
+    t.curses = [{ id: 0, holder: 0, fuse: 1, lastMoveEpoch: 0, unmovedEpochs: 0 }];
+    t.nextCurseId = 1;
+    t.players[1].charmUntil = 5;
+    t.players[2].charmUntil = 5;
+    t.players[3].shieldUntil = 5;
+    const o = nextState(t, [], R(k), dc, O).state;
+    assert.ok(o.curses.length >= 1, 'a curse stays in play');
+    assert.ok(!o.curses.some((c) => c.holder === 3), 'never on the shielded player');
+  }
+});
+
+test('a charm wards against Whirlwind and against splits', () => {
+  const s = fresh(20);
+  oneCurse(s, 0);
+  for (const p of s.players) if (p.index > 1) p.charmUntil = 5;
+  s.event = { kind: 'whirlwind', startEpoch: 0, endEpoch: 0 };
+  const out = nextState(s, [], R(0), cfg, O).state;
+  assert.ok(holdsCurse(out, 1), 'the only unwarded player catches the whirlwind curse');
+
+  const sp = fresh(20, { splitAfterEpochs: 1, curseCapDivisor: 1 });
+  oneCurse(sp, 0);
+  for (const p of sp.players) if (p.index > 1) p.charmUntil = 5;
+  const o2 = nextState(sp, [], R(1), withConfig({ eventsEnabled: false, splitAfterEpochs: 1, curseCapDivisor: 1 }), O).state;
+  assert.equal(o2.curses.length, 2, 'the unmoved curse split');
+  assert.ok(holdsCurse(o2, 1), 'the twin lands on the unwarded player');
 });
 
 test('explosion eliminates the holder and keeps a winner at the end', () => {
@@ -196,6 +263,7 @@ test('darkness hides the list and gives one pass', () => {
   assert.equal(out.darkness, true);
   assert.equal(out.riskList, null);
   assert.equal(out.players[2].passes, cfg.freePasses + 1);
+  assert.equal(out.curses.length, 2, 'Darkness keeps two curses');
 });
 
 test('ghosts haunt and predict, living players cannot', () => {
@@ -284,7 +352,7 @@ function playBundle(): RevealBundle {
   }
   const pool = 1000n * 10n ** 18n;
   const p = computePayouts(s, pool, conf);
-  return { version: 1, roundId: 'rv', chainId: 'LOCAL', config: conf, players, seed: '0xseedv', roundSecret: secret, initialStateHash, epochs, finalStateHash: stateCommitment(s, epochSalt(secret, 'rv', s.epoch)), pool: pool.toString(), ranking: p.ranking, amounts: p.amounts.map(String), treasury: p.treasury.toString() };
+  return { version: 2, roundId: 'rv', chainId: 'LOCAL', config: conf, players, seed: '0xseedv', roundSecret: secret, initialStateHash, epochs, finalStateHash: stateCommitment(s, epochSalt(secret, 'rv', s.epoch)), pool: pool.toString(), ranking: p.ranking, amounts: p.amounts.map(String), treasury: p.treasury.toString() };
 }
 
 test('verifier accepts an honest bundle and catches tampering', () => {
@@ -323,7 +391,7 @@ test('secret draws: the public seed alone does not give holders, cards or decoys
 
 test('malformed actions are dropped and never corrupt the state', () => {
   const s = fresh(30);
-  s.players[2].items.smoke = 1;
+  s.players[2].items.charm = 1;
   const junk = [
     { t: 'useItem', p: 1, item: 'toString' },
     { t: 'useItem', p: 1, item: '__proto__' },
@@ -336,13 +404,16 @@ test('malformed actions are dropped and never corrupt the state', () => {
     { t: 'credit', p: 1, kind: 'gold', qty: 1, ref: 'x' },
     { t: 'nope', p: 1 },
     null,
-    { t: 'useItem', p: 2, item: 'smoke', memo: '5n' },
+    { t: 'useItem', p: 2, item: 'smoke' },
+    { t: 'credit', p: 2, kind: 'smoke', qty: 1, ref: 'x' },
+    { t: 'useItem', p: 2, item: 'charm', memo: '5n' },
   ] as unknown as Action[];
   const out = nextState(s, junk, R(0), cfg, O).state;
   assert.doesNotThrow(() => canonicalJson(out));
   assert.equal(out.players[1].absenceN, null);
   assert.equal(out.players[1].passes, cfg.freePasses);
-  assert.equal(out.players[2].items.smoke, 0, 'the valid action still applies');
+  assert.equal(out.players[2].items.charm, 0, 'the valid action still applies');
+  assert.equal((out.players[2].items as Record<string, number>).smoke, undefined, 'smoke no longer exists');
 });
 
 test('a carrier survives one explosion, then the protection is gone', () => {
@@ -386,17 +457,6 @@ test('a charmed player is skipped by new curses when anyone else can take them',
   }
 });
 
-test('smoke comes back when the next list is hidden', () => {
-  const s = fresh(12);
-  oneCurse(s, 0, 1);
-  s.players[1].alive = false;
-  s.players[3].items.smoke = 1;
-  const out = nextState(s, [{ t: 'useItem', p: 3, item: 'smoke' }], R(0), cfg, O);
-  assert.equal(out.state.riskList, null, 'darkness hides the list');
-  assert.equal(out.state.players[3].items.smoke, 1);
-  assert.ok(out.privateNotes[3].some((n) => n.t === 'itemReturned'));
-});
-
 test('a standing order passes every epoch while the list is hidden', () => {
   const s = fresh(12);
   s.darkness = true;
@@ -416,4 +476,41 @@ test('a mirror bounce does not shrink the fuse', () => {
   const c = out.curses.find((x) => x.id === 999)!;
   assert.equal(c.holder, 0);
   assert.equal(c.fuse, 100000 - cfg.epochSeconds);
+});
+
+import { passPrice, lanternPrice, itemPrice, engineProfile } from '../src/index.ts';
+
+test('prices: passes rise by half the base, lanterns are flat, the second item doubles', () => {
+  const c = withConfig({ entryFee: 1 });
+  assert.deepEqual([0, 1, 2, 3, 4].map((b) => Number(passPrice(c, b).toFixed(6))), [0.2, 0.3, 0.4, 0.5, 0.6]);
+  assert.equal(lanternPrice(c), 0.3);
+  assert.equal(itemPrice(c, 'charm', 0), 0.3);
+  assert.equal(itemPrice(c, 'charm', 1), 0.6);
+  assert.equal(itemPrice(c, 'mirror', 0), 0.4);
+  assert.equal(passPrice(withConfig({ entryFee: 10 }), 0), 2, 'prices scale with the room fee');
+});
+
+test('profiles turn fuse epochs into seconds for the real epoch length', () => {
+  const q = engineProfile('quick', 30);
+  assert.equal(q.epochSeconds, 30);
+  assert.equal(q.fuseMinStart, 90);
+  assert.equal(q.fuseMaxStart, 180);
+  assert.equal(q.fuseFloor, 30);
+  assert.equal(q.freePasses, 10);
+  assert.equal(engineProfile('full', 600).freePasses, 12);
+  assert.throws(() => engineProfile('quick', 0));
+});
+
+test('credits are counted for the item caps and the verifier rejects too many', () => {
+  const s = fresh(20);
+  const out = nextState(s, [{ t: 'credit', p: 1, kind: 'mirror', qty: 2, ref: 'a' }], R(0), cfg, O).state;
+  assert.equal(privateView(out, 1).mirrorsBought, 2);
+
+  const b = playBundle();
+  const forged = structuredClone(b);
+  forged.epochs[0].actions.unshift({ t: 'credit', p: 0, kind: 'charm', qty: 3, ref: 'x' });
+  assert.ok(verifyBundle(forged).errors.some((e) => /cap/.test(e)), 'three charms break the cap');
+  const v1 = structuredClone(b) as unknown as { version: number };
+  v1.version = 1;
+  assert.equal(verifyBundle(v1 as unknown as RevealBundle).ok, false, 'a v1 bundle is refused');
 });

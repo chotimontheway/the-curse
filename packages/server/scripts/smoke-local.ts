@@ -1,5 +1,6 @@
-// Smoke test against a running local server: a "human" joins with a dev
-// wallet, signs a session, reads their private view and plays a few moves.
+// Quick test against a running local server: a "human" creates a room with a
+// dev wallet (and so joins it), signs a session, reads their private view and
+// plays a few moves.
 //   node packages/server/scripts/smoke-local.ts http://localhost:8821
 import { stark, typedData, num } from 'starknet';
 import { actionHash } from '@curse/engine';
@@ -22,12 +23,15 @@ const sessionKey = stark.randomAddress();
 const sessionPub = publicKeyOf(sessionKey);
 
 const info = await api('/api/info');
-const rounds = await api('/api/rounds');
-const lobby = rounds.find((r: any) => r.phase === 'lobby');
-if (!lobby) throw new Error('no lobby round');
-const roundId = lobby.id;
-const { index } = await api('/api/dev/join', { roundId, player: me });
-console.log('joined round', roundId, 'as index', index);
+// Create a room at the minimum fee and size; the creator joins it as player 0.
+const rooms = info.rooms;
+const w = BigInt(rooms.minEntryFee);
+const entryFee = `${w / 10n ** 18n}.${(w % 10n ** 18n).toString().padStart(18, '0')}`;
+const minPlayers = rooms.minPlayersFloor;
+const created = await api('/api/dev/create-room', { player: me, entryFee, minPlayers, maxPlayers: Math.min(rooms.maxPlayersCap, minPlayers * 2), startInSeconds: 10 });
+const roundId = String(created.id);
+const index = 0;
+console.log('created room', roundId, 'and joined as index', index);
 
 const expires = Math.floor(Date.now() / 1000) + 3600;
 const td = sessionTypedData(info.chainId, roundId, starkKeyOf(sessionPub), expires);

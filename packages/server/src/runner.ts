@@ -18,6 +18,7 @@ import {
   secretCommitment,
   playersHash,
   eventActive,
+  BUNDLE_VERSION,
 } from '@curse/engine';
 import type { Action, GameConfig, PrivateNote, PublicEpochLog, RoundState, CreditKind } from '@curse/engine';
 import type { ChainAdapter, ChainRound } from './chain.ts';
@@ -52,6 +53,10 @@ interface Session {
 
 interface Persisted {
   roundId: string;
+  // The round's own engine config, resolved once from the chain room and the
+  // server settings, and kept for the round's whole life (restarts included):
+  // the bundle carries it and the verifier replays with it.
+  cfg: GameConfig | null;
   phase: Phase;
   seed: string | null;
   state: RoundState | null;
@@ -71,7 +76,9 @@ interface Persisted {
 export interface RunnerOptions {
   roundId: string;
   chain: ChainAdapter;
-  cfg: GameConfig;
+  // Builds the round's config from its on-chain room. Called once, on the
+  // first chain read; the result is persisted.
+  makeCfg: (cr: ChainRound) => GameConfig;
   epochMs: number;
   masterSecret: string;
   // Separates secrets per deployment: a new contract restarts round ids at 1,
@@ -94,8 +101,11 @@ export class RoundRunner extends EventEmitter {
     this.setMaxListeners(1000);
     this.o = o;
     this.roundId = o.roundId;
-    this.p = (o.store.load(o.roundId) as Persisted | null) ?? {
+    const saved = o.store.load(o.roundId) as Persisted | null;
+    if (saved && saved.cfg === undefined) saved.cfg = null;
+    this.p = saved ?? {
       roundId: o.roundId,
+      cfg: null,
       phase: 'lobby',
       seed: null,
       state: null,
@@ -130,6 +140,17 @@ export class RoundRunner extends EventEmitter {
   }
   get chainInfo(): ChainRound | null {
     return this.chainRound;
+  }
+  // The round's config once the room has been read from the chain.
+  get config(): GameConfig | null {
+    return this.p.cfg;
+  }
+  private get cfg(): GameConfig {
+    if (!this.p.cfg) throw new Error('round config not resolved yet');
+    return this.p.cfg;
+  }
+  get lastLog(): PublicEpochLog | null {
+    return this.p.epochs.length ? this.p.epochs[this.p.epochs.length - 1].publicLog : null;
   }
 
   private roundSecret(): string {
@@ -173,6 +194,10 @@ export class RoundRunner extends EventEmitter {
       this.lastChainRead = Date.now();
       this.chainRound = await this.o.chain.getRound(this.roundId);
       const cr = this.chainRound;
+      if (!this.p.cfg) {
+        this.p.cfg = this.o.makeCfg(cr);
+        this.save();
+      }
       // Lobby arrivals and purchases change the chain view without changing the game state.
       const chainSig = `${cr.status}|${cr.players.length}|${cr.pool}|${cr.antidoteSettled}|${cr.finalizeAfter}`;
       if (chainSig !== this.lastChainSig) {
@@ -219,6 +244,15 @@ export class RoundRunner extends EventEmitter {
       const fresh = await this.o.chain.getRound(this.roundId, 0);
       const players = fresh.players.map(normalizeAddress);
       await this.o.chain.startRound(this.roundId, playersHash(players), players.length, secretCommitment(this.roundSecret()));
+    } else if (cr.status !== 'starting') {
+      // Already past the lobby on-chain, but this server holds no state for it
+      // (another server ran it, or the data dir was lost). It cannot be driven
+      // from here, so watch it slowly instead of retrying open_round forever.
+      console.warn(`[round ${this.roundId}] status ${cr.status} on-chain with no saved state here: watching only`);
+      this.p.phase = 'ended';
+      this.save();
+      this.emitPublic();
+      return;
     }
     this.p.phase = 'starting';
     this.save();
@@ -229,7 +263,8 @@ export class RoundRunner extends EventEmitter {
   private lastSettleTry = 0;
   private async maybeSettleAntidote(cr: ChainRound): Promise<void> {
     if (cr.antidoteSettled || cr.gameOver || cr.openTime === 0 || cr.committed) return;
-    if (Date.now() - this.lastSettleTry < 15_000) return;
+    // Short epochs need a quicker retry, or settling slips a whole epoch.
+    if (Date.now() - this.lastSettleTry < Math.min(15_000, Math.max(2_000, this.o.epochMs / 3))) return;
     this.lastSettleTry = Date.now();
     if ((await this.o.chain.now()) < cr.openTime + this.o.chain.timing.antidoteRevealEnd) return;
     if (await this.o.chain.settleAntidote(this.roundId)) await this.pollPurchases(true);
@@ -239,7 +274,7 @@ export class RoundRunner extends EventEmitter {
     const cr = await this.o.chain.getRound(this.roundId);
     const seed = await this.o.chain.setupSeed(this.roundId);
     const players = cr.players.map(normalizeAddress);
-    const s = createRound(this.roundId, players, seed, this.o.cfg, this.roundSecret());
+    const s = createRound(this.roundId, players, seed, this.cfg, this.roundSecret());
     const h = this.hashState(s);
     await this.o.chain.openRound(this.roundId, h, s.riskList ?? []);
     this.p.seed = seed;
@@ -302,7 +337,7 @@ export class RoundRunner extends EventEmitter {
     const actions = fz.actions;
     const aHash = fz.actionsHash;
     const randomness = await this.o.chain.epochRandomness(this.roundId, e);
-    const res = nextState(s, actions, randomness, this.o.cfg, { secret: this.roundSecret() });
+    const res = nextState(s, actions, randomness, this.cfg, { secret: this.roundSecret() });
     const next = res.state;
     const nextHash = this.hashState(next);
     const night = next.event?.kind === 'nightMarket' && next.event.startEpoch <= next.epoch && next.event.endEpoch >= next.epoch;
@@ -344,12 +379,12 @@ export class RoundRunner extends EventEmitter {
     const s = this.p.state!;
     // submit_result voids an auction that is still running, so nothing waits on its clock.
     const cr = await this.o.chain.getRound(this.roundId, 0);
-    const payout = computePayouts(s, cr.pool, this.o.cfg);
+    const payout = computePayouts(s, cr.pool, this.cfg);
     const bundle = {
-      version: 1,
+      version: BUNDLE_VERSION,
       roundId: this.roundId,
       chainId: this.o.chain.chainId,
-      config: this.o.cfg,
+      config: this.cfg,
       players: s.players.map((p) => p.addr),
       seed: this.p.seed,
       roundSecret: this.roundSecret(),
@@ -426,7 +461,7 @@ export class RoundRunner extends EventEmitter {
     const action = sanitizeAction(raw, s.players.length);
     if (!action) throw new Error('malformed action');
     if (action.t === 'credit') throw new Error('credits come from the chain');
-    // Known now: will the next list be hidden? Then Smoke and haunts cannot work.
+    // Known now: will the next list be hidden? Then a haunt cannot work.
     const next = s.epoch + 1;
     const hiddenNext = s.darkness || eventActive(s, 'fog', next) || (s.upcomingEvent?.kind === 'fog' && s.upcomingEvent.startEpoch === next);
     const me = s.players[action.p];
@@ -456,9 +491,10 @@ export class RoundRunner extends EventEmitter {
       }
       case 'useItem': {
         if (!me.alive) throw new Error('ghosts cannot use items');
+        if (!Object.hasOwn(me.items, action.item)) throw new Error('unknown item');
+        // Every use needs stock: items held plus purchases credited this epoch.
         const have = me.items[action.item] + credited(action.item);
         if (have < 1) throw new Error('you do not have that item');
-        if (action.item === 'smoke' && hiddenNext) throw new Error('the next list is hidden, Smoke would do nothing');
         if (mine.some((a) => a.t === 'useItem' && a.item === action.item)) throw new Error('already used this epoch');
         break;
       }
@@ -502,6 +538,8 @@ export class RoundRunner extends EventEmitter {
             pool: cr.pool.toString(),
             minPlayers: cr.minPlayers,
             maxPlayers: cr.maxPlayers,
+            entryFee: cr.entryFee.toString(),
+            creator: normalizeAddress(cr.creator),
             openTime: cr.openTime,
             lastProgress: cr.lastProgress,
             finalizeAfter: cr.finalizeAfter,

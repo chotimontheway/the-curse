@@ -31,17 +31,20 @@ export interface GameConfig {
   riskMultiplier: number; // list size >= riskMultiplier * active curses
   riskMinPct: number; // list size >= this % of survivors
   ghostHauntCapPct: number; // ghost additions capped at this % of the base list
-  smokeDecoys: number;
 
   // Darkness (endgame)
   darknessAt: number; // survivors <= this: list hidden, +1 pass, faster fuses
   darknessFuseNum: number;
   darknessFuseDen: number;
+  darknessCurses: number; // Darkness keeps at least this many curses while survivors allow
 
-  // Items
+  // Items. Charm is a ward against curses that arrive by chance (new curses,
+  // splits, Whirlwind, Antidote redirects) but not against passes.
   charmEpochs: number;
   mirrorEpochs: number;
   maxLanterns: number;
+  maxCharms: number;
+  maxMirrors: number;
 
   // Events
   eventsEnabled: boolean;
@@ -59,13 +62,14 @@ export interface GameConfig {
   carrierBonusPoints: number;
   carrierBonusSurvivorPct: number;
 
-  // Prices in STRK (the contract enforces its own copy in wei)
+  // The room's entry fee in STRK. Every price is basis points of it; the
+  // contract charges the same formulas in wei.
   entryFee: number;
-  passBasePrice: number;
-  lanternBasePrice: number;
-  charmPrice: number;
-  mirrorPrice: number;
-  smokePrice: number;
+  passBps: number; // first extra pass
+  passStepBps: number; // each further pass costs this much more
+  lanternBps: number; // flat
+  charmBps: number; // doubles per Charm bought
+  mirrorBps: number; // doubles per Mirror bought
 
   payoutBps: PayoutBps;
 }
@@ -84,21 +88,23 @@ export const DEFAULT_CONFIG: GameConfig = {
   splitAfterEpochs: 6,
   incubationEpochs: 0,
 
-  freePasses: 10,
+  freePasses: 12,
   maxPassPurchases: 5,
 
   riskMultiplier: 3,
   riskMinPct: 20,
   ghostHauntCapPct: 30,
-  smokeDecoys: 3,
 
   darknessAt: 10,
   darknessFuseNum: 3,
   darknessFuseDen: 2,
+  darknessCurses: 2,
 
-  charmEpochs: 1,
-  mirrorEpochs: 6,
+  charmEpochs: 3,
+  mirrorEpochs: 3,
   maxLanterns: 3,
+  maxCharms: 2,
+  maxMirrors: 2,
 
   eventsEnabled: true,
   eventEveryEpochs: 36,
@@ -114,11 +120,11 @@ export const DEFAULT_CONFIG: GameConfig = {
   carrierBonusSurvivorPct: 25,
 
   entryFee: 10,
-  passBasePrice: 2,
-  lanternBasePrice: 5,
-  charmPrice: 3,
-  mirrorPrice: 4,
-  smokePrice: 2,
+  passBps: 2000,
+  passStepBps: 1000,
+  lanternBps: 3000,
+  charmBps: 3000,
+  mirrorBps: 4000,
 
   payoutBps: {
     first: 3500,
@@ -135,20 +141,46 @@ export function withConfig(overrides: Partial<GameConfig> = {}): GameConfig {
   return { ...DEFAULT_CONFIG, ...overrides, payoutBps: { ...DEFAULT_CONFIG.payoutBps, ...(overrides.payoutBps ?? {}) } };
 }
 
-// Price of the next pass for a player who already bought `bought` passes.
+// Deployment profiles. Fuses are given in epochs and turned into seconds for
+// the real epoch length, so the engine clock always matches the server's.
+export type ProfileName = 'quick' | 'full';
+const PROFILE_EPOCHS: Record<ProfileName, { fuseMin: number; fuseMax: number; fuseFloor: number; splitAfterEpochs: number; freePasses: number }> = {
+  quick: { fuseMin: 3, fuseMax: 6, fuseFloor: 1, splitAfterEpochs: 3, freePasses: 10 },
+  full: { fuseMin: 8, fuseMax: 16, fuseFloor: 1, splitAfterEpochs: 6, freePasses: 12 },
+};
+
+export function engineProfile(name: ProfileName, epochSeconds: number): Partial<GameConfig> {
+  const p = PROFILE_EPOCHS[name];
+  if (!p) throw new Error(`unknown profile ${name}`);
+  if (!(epochSeconds > 0) || !Number.isInteger(epochSeconds)) throw new Error('epochSeconds must be a positive integer');
+  return {
+    epochSeconds,
+    fuseMinStart: p.fuseMin * epochSeconds,
+    fuseMaxStart: p.fuseMax * epochSeconds,
+    fuseFloor: p.fuseFloor * epochSeconds,
+    splitAfterEpochs: p.splitAfterEpochs,
+    freePasses: p.freePasses,
+  };
+}
+
+const bpsOf = (cfg: GameConfig, bps: number) => (cfg.entryFee * bps) / 10000;
+
+// Price of the next pass for a player who already bought `bought` passes:
+// 0.2, 0.3, 0.4, 0.5, 0.6 of the entry fee with the default numbers.
 export function passPrice(cfg: GameConfig, bought: number): number {
-  return cfg.passBasePrice * 2 ** bought;
+  return bpsOf(cfg, cfg.passBps + cfg.passStepBps * bought);
 }
 
-// Lantern price never drops below twice the player's next pass price, so
-// "Lantern then Accuse" can never be a cheap way to farm passes.
-export function lanternPrice(cfg: GameConfig, lanternsBought: number, passesBought: number): number {
-  return Math.max(cfg.lanternBasePrice * 2 ** lanternsBought, 2 * passPrice(cfg, passesBought));
+// Lanterns cost the same every time.
+export function lanternPrice(cfg: GameConfig): number {
+  return bpsOf(cfg, cfg.lanternBps);
 }
 
-// Items double in price each time a player buys one of the same kind (the
-// contract does the same), so nobody can buy lasting immunity with Mirrors.
-export function itemPrice(cfg: GameConfig, kind: 'charm' | 'mirror' | 'smoke', bought: number): number {
-  const base = kind === 'charm' ? cfg.charmPrice : kind === 'mirror' ? cfg.mirrorPrice : cfg.smokePrice;
-  return base * 2 ** bought;
+// The second Charm or Mirror costs twice the first (each is capped at 2).
+export function itemPrice(cfg: GameConfig, kind: 'charm' | 'mirror', bought: number): number {
+  return bpsOf(cfg, kind === 'charm' ? cfg.charmBps : cfg.mirrorBps) * 2 ** bought;
+}
+
+export function itemCap(cfg: GameConfig, kind: 'charm' | 'mirror'): number {
+  return kind === 'charm' ? cfg.maxCharms : cfg.maxMirrors;
 }

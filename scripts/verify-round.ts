@@ -35,7 +35,8 @@ const S = {
   won: sel('AntidoteWon'),
   result: sel('ResultSubmitted'),
 };
-const KIND: Record<number, CreditKind> = { 0: 'pass', 1: 'charm', 2: 'mirror', 3: 'smoke', 4: 'lantern' };
+// Purchased.kind, the same map as packages/server/src/starknet-chain.ts. Id 3 (the old Smoke) no longer exists.
+const KIND: Record<number, CreditKind> = { 0: 'pass', 1: 'charm', 2: 'mirror', 4: 'lantern' };
 
 const bundle = (await (await fetch(`${server}/api/rounds/${round}/bundle`)).json()) as RevealBundle & { error?: string };
 if (bundle.error) throw new Error(bundle.error);
@@ -64,6 +65,7 @@ const span = (d: bigint[], at: number): [number[], number] => {
 };
 const rec: ChainRecord = { epochs: new Map(), purchases: [] };
 let postedBundleHash: string | undefined;
+const unknownKinds: number[] = [];
 for (const { key, d } of events) {
   if (key === S.starting) {
     rec.playersHash = hex(d[1]);
@@ -82,7 +84,9 @@ for (const { key, d } of events) {
     rec.epochs.set(e, { ...(rec.epochs.get(e) ?? {}), randomness: hex(d[1]), stateHash: hex(d[2]), riskList, eliminated });
   } else if (key === S.purchased) {
     // player, index, kind, qty, cost.low, cost.high, epoch, seq
-    const p: ChainPurchase = { ref: `${round}:${Number(d[7])}`, epoch: Number(d[6]), index: Number(d[1]), kind: KIND[Number(d[2])], qty: Number(d[3]) };
+    const kind = KIND[Number(d[2])];
+    if (!kind) unknownKinds.push(Number(d[2]));
+    const p: ChainPurchase = { ref: `${round}:${Number(d[7])}`, epoch: Number(d[6]), index: Number(d[1]), kind: kind ?? ('unknown' as CreditKind), qty: Number(d[3]) };
     rec.purchases!.push(p);
   } else if (key === S.won) {
     // player, index, bid.low, bid.high, epoch, seq
@@ -95,8 +99,16 @@ rec.purchases!.sort((a, b) => Number(a.ref.split(':')[1]) - Number(b.ref.split('
 
 // Pool and per-player payouts straight from storage.
 const call = async (entrypoint: string, calldata: (string | number)[]) => (await provider.callContract({ contractAddress: game, entrypoint, calldata: calldata.map((x) => num.toHex(x)) })).map((x) => BigInt(x));
+// Round felts: status, start_time, player_count, pool(2), ... antidote_void at
+// [25], then the room fields appended after it: entry_fee(2) at [26..27],
+// min_players [28], max_players [29], creator [30].
 const r = await call('get_round', [round]);
+if (r.length < 31) throw new Error(`get_round returned ${r.length} felts, expected 31: is GAME_ADDRESS a v2 contract?`);
 rec.pool = (r[3] + (r[4] << 128n)).toString();
+const entryFeeWei = r[26] + (r[27] << 128n);
+rec.minPlayers = Number(r[28]);
+rec.maxPlayers = Number(r[29]);
+const creator = hex(r[30]);
 const payouts: string[] = [];
 for (let i = 0; i < bundle.players.length; i++) {
   const who = (await call('player_at', [round, i]))[0];
@@ -107,8 +119,16 @@ for (let i = 0; i < bundle.players.length; i++) {
 rec.payouts = payouts;
 
 const report = verifyBundle(bundle, rec);
+for (const k of unknownKinds) report.errors.push(`a Purchased event carries unknown kind ${k}`);
+// The engine's ChainRecord has no fee field, so the room fee is checked here:
+// the bundle's entryFee (STRK) must be the on-chain fee exactly.
+const WEI = 10n ** 18n;
+const feeStrk = `${entryFeeWei / WEI}${entryFeeWei % WEI ? '.' + (entryFeeWei % WEI).toString().padStart(18, '0').replace(/0+$/, '') : ''}`;
+if (Number(feeStrk) !== bundle.config.entryFee) report.errors.push(`the bundle's entry fee ${bundle.config.entryFee} STRK differs from the on-chain room fee ${feeStrk} STRK`);
+if (report.errors.length) report.ok = false;
 const bh = bundleHash(bundle);
 if (!postedBundleHash || BigInt(postedBundleHash) !== BigInt(bh)) report.errors.push('the bundle hash differs from the one posted on-chain');
+console.log(`room: ${feeStrk} STRK entry, ${rec.minPlayers} to ${rec.maxPlayers} players, created by ${creator}`);
 console.log(`round ${round}: ${events.length} events, ${rec.epochs.size} epochs on-chain, ${rec.purchases!.length} purchases, pool ${Number(BigInt(rec.pool) / 10n ** 15n) / 1000} STRK`);
 console.log(`bundle hash ${bh} ${postedBundleHash && BigInt(postedBundleHash) === BigInt(bh) ? 'matches' : 'DOES NOT match'} the chain`);
 if (report.errors.length === 0) console.log(`OK: all ${report.epochsChecked} epochs, the secret commitment, every purchase and every payout check out.`);

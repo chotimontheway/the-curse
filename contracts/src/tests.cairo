@@ -1,11 +1,13 @@
 use core::poseidon::poseidon_hash_span;
 use starknet::syscalls::deploy_syscall;
-use starknet::testing::{set_block_hash, set_block_number, set_block_timestamp, set_contract_address};
+use starknet::testing::{
+    pop_log, set_block_hash, set_block_number, set_block_timestamp, set_contract_address,
+};
 use starknet::{ContractAddress, SyscallResultTrait};
 use crate::erc20::{IERC20Dispatcher, IERC20DispatcherTrait};
 use crate::game::{
     Config, CurseGame, ICurseGameDispatcher, ICurseGameDispatcherTrait, ITEM_CHARM, ITEM_MIRROR,
-    STATUS_CANCELLED, STATUS_FROZEN, STATUS_PLAYING, STATUS_RESULT, STATUS_STARTING,
+    STATUS_CANCELLED, STATUS_FROZEN, STATUS_OPEN, STATUS_PLAYING, STATUS_RESULT, STATUS_STARTING,
 };
 use crate::mock_erc20::MockERC20;
 use crate::mock_erc20::MockERC20::{IMintDispatcher, IMintDispatcherTrait};
@@ -20,25 +22,32 @@ fn fate() -> ContractAddress { addr('fate') }
 fn treasury() -> ContractAddress { addr('treasury') }
 fn player(i: u32) -> ContractAddress { addr(1000 + i.into()) }
 
-fn setup(min_players: u32, max_players: u32) -> (ICurseGameDispatcher, IERC20Dispatcher) {
-    set_block_number(100);
-    set_block_timestamp(1_000_000);
-    let (token_addr, _) = deploy_syscall(MockERC20::TEST_CLASS_HASH, 0, array![].span(), false).unwrap_syscall();
-    let cfg = Config {
+const NOW: u64 = 1_000_000;
+const LEAD: u64 = 6 * 3600;
+const MAX_LIVE: u32 = 3;
+const FUNDED: u32 = 12;
+
+fn base_config(token: ContractAddress) -> Config {
+    Config {
         owner: owner(),
         fate: fate(),
-        token: token_addr,
+        token,
         treasury: treasury(),
-        entry_fee: 10 * STRK,
-        pass_base: 2 * STRK,
-        lantern_base: 5 * STRK,
-        charm_price: 3 * STRK,
-        mirror_price: 4 * STRK,
-        smoke_price: 2 * STRK,
+        min_entry_fee: 1 * STRK,
+        max_entry_fee: 100 * STRK,
+        min_players_floor: 2,
+        max_players_cap: 10,
+        max_live_rounds: MAX_LIVE,
+        max_lobby_lead: LEAD,
+        pass_bps: 2000,
+        pass_step_bps: 1000,
+        lantern_bps: 3000,
+        charm_bps: 3000,
+        mirror_bps: 4000,
         max_pass_purchases: 5,
         max_lanterns: 3,
-        min_players,
-        max_players,
+        max_charms: 2,
+        max_mirrors: 2,
         treasury_bps: 1000,
         challenge_seconds: 86400,
         cancel_grace: 3600,
@@ -47,20 +56,42 @@ fn setup(min_players: u32, max_players: u32) -> (ICurseGameDispatcher, IERC20Dis
         antidote_commit_end: 18 * 3600,
         antidote_reveal_end: 19 * 3600,
         randomness_delay: 11,
-    };
+    }
+}
+
+fn deploy_token() -> ContractAddress {
+    set_block_number(100);
+    set_block_timestamp(NOW);
+    let (token_addr, _) = deploy_syscall(MockERC20::TEST_CLASS_HASH, 0, array![].span(), false).unwrap_syscall();
+    token_addr
+}
+
+fn deploy_game(cfg: Config) -> ContractAddress {
     let mut calldata = array![];
     cfg.serialize(ref calldata);
     let (game_addr, _) = deploy_syscall(CurseGame::TEST_CLASS_HASH, 0, calldata.span(), false).unwrap_syscall();
+    game_addr
+}
+
+fn setup() -> (ICurseGameDispatcher, IERC20Dispatcher) {
+    let token_addr = deploy_token();
+    let game_addr = deploy_game(base_config(token_addr));
     let token = IERC20Dispatcher { contract_address: token_addr };
     let mint = IMintDispatcher { contract_address: token_addr };
     let mut i: u32 = 0;
-    while i < max_players {
+    while i < FUNDED {
         mint.mint(player(i), 1000 * STRK);
         set_contract_address(player(i));
         token.approve(game_addr, 1000 * STRK);
         i += 1;
     }
     (ICurseGameDispatcher { contract_address: game_addr }, token)
+}
+
+// The owner opens a house room (no auto-join) starting now.
+fn room(game: ICurseGameDispatcher, fee: u256, min_players: u32, max_players: u32) -> u64 {
+    as_(owner());
+    game.create_round(NOW, fee, min_players, max_players)
 }
 
 fn as_(who: ContractAddress) {
@@ -78,9 +109,8 @@ fn join_all(game: ICurseGameDispatcher, round: u64, n: u32) {
 
 // Creates a round with n players and opens it (setup randomness included).
 fn playing_round(n: u32) -> (ICurseGameDispatcher, IERC20Dispatcher, u64) {
-    let (game, token) = setup(2, n);
-    as_(owner());
-    let round = game.create_round(1_000_000);
+    let (game, token) = setup();
+    let round = room(game, 10 * STRK, 2, n);
     join_all(game, round, n);
     as_(fate());
     game.start_round(round, 'players', n, 'secret');
@@ -108,9 +138,8 @@ fn bid_hash(bid: u256, salt: felt252, who: ContractAddress) -> felt252 {
 
 #[test]
 fn test_join_and_pool() {
-    let (game, token) = setup(2, 4);
-    as_(owner());
-    let round = game.create_round(1_000_000);
+    let (game, token) = setup();
+    let round = room(game, 10 * STRK, 2, 4);
     join_all(game, round, 3);
     let r = game.get_round(round);
     assert(r.player_count == 3, 'count');
@@ -122,9 +151,8 @@ fn test_join_and_pool() {
 #[test]
 #[should_panic]
 fn test_double_join_fails() {
-    let (game, _) = setup(2, 4);
-    as_(owner());
-    let round = game.create_round(1_000_000);
+    let (game, _) = setup();
+    let round = room(game, 10 * STRK, 2, 4);
     as_(player(0));
     game.join(round);
     game.join(round);
@@ -132,9 +160,8 @@ fn test_double_join_fails() {
 
 #[test]
 fn test_setup_randomness_needs_delay_and_uses_block_hash() {
-    let (game, _) = setup(2, 3);
-    as_(owner());
-    let round = game.create_round(1_000_000);
+    let (game, _) = setup();
+    let round = room(game, 10 * STRK, 2, 3);
     join_all(game, round, 3);
     as_(fate());
     game.start_round(round, 'players', 3, 'secret');
@@ -152,9 +179,8 @@ fn test_setup_randomness_needs_delay_and_uses_block_hash() {
 #[test]
 #[should_panic]
 fn test_open_too_early_fails() {
-    let (game, _) = setup(2, 3);
-    as_(owner());
-    let round = game.create_round(1_000_000);
+    let (game, _) = setup();
+    let round = room(game, 10 * STRK, 2, 3);
     join_all(game, round, 3);
     as_(fate());
     game.start_round(round, 'players', 3, 'secret');
@@ -198,27 +224,38 @@ fn test_anyone_can_reveal_randomness() {
 }
 
 #[test]
-fn test_pass_prices_double_and_night_market_halves() {
+fn test_pass_prices_linear_lantern_flat_and_night_market_halves() {
     let (game, token, round) = playing_round(3);
     as_(player(0));
-    assert(game.pass_price(round, player(0), 3) == 14 * STRK, 'price 2+4+8');
+    // fee 10: passes cost 2, 3, 4, 5, 6
+    assert(game.pass_price(round, player(0), 3) == 9 * STRK, 'price 2+3+4');
     let before = token.balance_of(player(0));
     game.buy_passes(round, 3);
-    assert(before - token.balance_of(player(0)) == 14 * STRK, 'paid');
+    assert(before - token.balance_of(player(0)) == 9 * STRK, 'paid');
     assert(game.player_stats(round, player(0)).passes_bought == 3, 'bought');
-    assert(game.pass_price(round, player(0), 1) == 16 * STRK, 'next 16');
-    // Lantern floor: max(5, 2 * 16) = 32
-    assert(game.lantern_price(round, player(0), 1) == 32 * STRK, 'lantern floor');
+    assert(game.pass_price(round, player(0), 1) == 5 * STRK, 'next 5');
+    assert(game.pass_price(round, player(0), 2) == 11 * STRK, 'last two 5+6');
+    // Lantern is flat (0.3 x fee) whatever was bought before.
+    assert(game.lantern_price(round, player(0), 1) == 3 * STRK, 'lantern flat');
+    assert(game.lantern_price(round, player(0), 3) == 9 * STRK, 'three lanterns');
+    game.buy_lanterns(round, 1);
+    assert(game.lantern_price(round, player(0), 1) == 3 * STRK, 'still flat');
     // Night market for the next epoch halves prices.
     as_(fate());
     set_block_number(200);
-    game.commit_epoch(round, 0, 'a', 1);
+    game.commit_epoch(round, 0, 'a', 2);
     set_block_hash(201, 'h');
     set_block_number(211);
     game.finalize_epoch(round, 0, 's', array![], array![], true, false);
     assert(game.item_price(round, player(0), ITEM_MIRROR, 2) == 6 * STRK, 'half of 4+8');
+    assert(game.pass_price(round, player(0), 1) == 5 * STRK / 2, 'half of 5');
+    assert(game.lantern_price(round, player(0), 1) == 3 * STRK / 2, 'half of 3');
+    let before2 = token.balance_of(player(0));
+    as_(player(0));
+    game.buy_passes(round, 1);
+    assert(before2 - token.balance_of(player(0)) == 5 * STRK / 2, 'paid half');
     let r = game.get_round(round);
-    assert(r.pool == 30 * STRK + 14 * STRK, 'pool grows');
+    assert(r.pool == 30 * STRK + 9 * STRK + 3 * STRK + 5 * STRK / 2, 'pool grows');
 }
 
 #[test]
@@ -340,9 +377,8 @@ fn test_freeze_and_resolve() {
 
 #[test]
 fn test_cancel_and_refund_when_under_minimum() {
-    let (game, token) = setup(5, 6);
-    as_(owner());
-    let round = game.create_round(1_000_000);
+    let (game, token) = setup();
+    let round = room(game, 10 * STRK, 5, 6);
     join_all(game, round, 3);
     set_block_timestamp(1_000_000 + 3600);
     as_(player(1));
@@ -365,7 +401,7 @@ fn test_stalled_round_refunds_everything_paid() {
     let b = token.balance_of(player(0));
     as_(player(0));
     game.claim_refund(round);
-    assert(token.balance_of(player(0)) - b == 16 * STRK, 'entry + passes');
+    assert(token.balance_of(player(0)) - b == 15 * STRK, 'entry + passes');
 }
 
 // The Fate server computes epoch randomness off-chain with starknet.js
@@ -379,9 +415,8 @@ fn test_poseidon_matches_starknet_js() {
 #[test]
 #[should_panic]
 fn test_start_round_rejects_a_stale_player_count() {
-    let (game, _) = setup(2, 4);
-    as_(owner());
-    let round = game.create_round(1_000_000);
+    let (game, _) = setup();
+    let round = room(game, 10 * STRK, 2, 4);
     join_all(game, round, 3);
     as_(fate());
     game.start_round(round, 'players', 2, 'secret');
@@ -390,9 +425,8 @@ fn test_start_round_rejects_a_stale_player_count() {
 #[test]
 #[should_panic]
 fn test_start_round_needs_a_secret_commit() {
-    let (game, _) = setup(2, 4);
-    as_(owner());
-    let round = game.create_round(1_000_000);
+    let (game, _) = setup();
+    let round = room(game, 10 * STRK, 2, 4);
     join_all(game, round, 3);
     as_(fate());
     game.start_round(round, 'players', 3, 0);
@@ -451,12 +485,22 @@ fn test_submit_result_needs_game_over() {
 fn test_item_prices_double_per_kind() {
     let (game, token, round) = playing_round(3);
     as_(player(0));
-    assert(game.item_price(round, player(0), ITEM_MIRROR, 3) == 28 * STRK, '4+8+16');
+    // fee 10: Mirror 4 then 8, Charm 3 then 6. Views quote past the cap too.
+    assert(game.item_price(round, player(0), ITEM_MIRROR, 1) == 4 * STRK, 'mirror 4');
+    assert(game.item_price(round, player(0), ITEM_MIRROR, 2) == 12 * STRK, '4+8');
+    assert(game.item_price(round, player(0), ITEM_MIRROR, 3) == 28 * STRK, 'quote 4+8+16');
     let before = token.balance_of(player(0));
     game.buy_item(round, ITEM_MIRROR, 2);
     assert(before - token.balance_of(player(0)) == 12 * STRK, 'paid 4+8');
-    assert(game.item_price(round, player(0), ITEM_MIRROR, 1) == 16 * STRK, 'next 16');
+    assert(game.player_stats(round, player(0)).mirrors_bought == 2, 'mirrors bought');
+    assert(game.item_price(round, player(0), ITEM_MIRROR, 1) == 16 * STRK, 'next quote 16');
     assert(game.item_price(round, player(0), ITEM_CHARM, 1) == 3 * STRK, 'other kinds unaffected');
+    let before2 = token.balance_of(player(0));
+    game.buy_item(round, ITEM_CHARM, 1);
+    assert(game.item_price(round, player(0), ITEM_CHARM, 1) == 6 * STRK, 'second charm 6');
+    game.buy_item(round, ITEM_CHARM, 1);
+    assert(before2 - token.balance_of(player(0)) == 9 * STRK, 'paid 3+6');
+    assert(game.player_stats(round, player(0)).charms_bought == 2, 'charms bought');
 }
 
 #[test]
@@ -560,9 +604,8 @@ fn test_game_over_during_auction_voids_it_and_results_go_through() {
 
 #[test]
 fn test_full_lobby_can_be_cancelled_after_grace() {
-    let (game, _) = setup(2, 3);
-    as_(owner());
-    let round = game.create_round(1_000_000);
+    let (game, _) = setup();
+    let round = room(game, 10 * STRK, 2, 3);
     join_all(game, round, 3);
     set_block_timestamp(1_000_000 + 3600);
     as_(player(0));
@@ -573,9 +616,8 @@ fn test_full_lobby_can_be_cancelled_after_grace() {
 #[test]
 #[should_panic]
 fn test_lobby_closes_after_grace() {
-    let (game, _) = setup(5, 6);
-    as_(owner());
-    let round = game.create_round(1_000_000);
+    let (game, _) = setup();
+    let round = room(game, 10 * STRK, 5, 6);
     set_block_timestamp(1_000_000 + 3600);
     as_(player(0));
     game.join(round);
@@ -596,4 +638,608 @@ fn test_unresolved_frozen_round_can_be_cancelled() {
     let b = token.balance_of(player(2));
     game.claim_refund(round);
     assert(token.balance_of(player(2)) - b == 10 * STRK, 'refund');
+}
+
+// ---------- v2: rooms, live cap, bps prices, caps, treasury ----------
+
+// Fate starts and opens a round that already holds n players.
+fn start_and_open(game: ICurseGameDispatcher, round: u64, n: u32) {
+    as_(fate());
+    game.start_round(round, 'players', n, 'secret');
+    let sb = game.get_round(round).setup_block;
+    set_block_hash(sb + 1, 'setup hash');
+    set_block_number(sb + 11);
+    game.open_round(round, 'state0', array![0, 1]);
+}
+
+// Ends a playing round (everyone else eliminated) and posts the result.
+fn finish(game: ICurseGameDispatcher, round: u64, amounts: Array<u256>) {
+    resolve_epoch(game, round, 0, array![1, 2], true);
+    as_(fate());
+    game.submit_result(round, 'bundle', amounts);
+}
+
+#[test]
+#[should_panic(expected: ('fee too low', 'ENTRYPOINT_FAILED'))]
+fn test_create_rejects_fee_below_min() {
+    let (game, _) = setup();
+    room(game, 1 * STRK - 1, 2, 4);
+}
+
+#[test]
+#[should_panic(expected: ('fee too high', 'ENTRYPOINT_FAILED'))]
+fn test_create_rejects_fee_above_max() {
+    let (game, _) = setup();
+    room(game, 100 * STRK + 1, 2, 4);
+}
+
+#[test]
+#[should_panic(expected: ('min players too low', 'ENTRYPOINT_FAILED'))]
+fn test_create_rejects_min_below_floor() {
+    let (game, _) = setup();
+    room(game, 10 * STRK, 1, 4);
+}
+
+#[test]
+#[should_panic(expected: ('max players too high', 'ENTRYPOINT_FAILED'))]
+fn test_create_rejects_max_above_cap() {
+    let (game, _) = setup();
+    room(game, 10 * STRK, 2, 11);
+}
+
+#[test]
+#[should_panic(expected: ('max below min', 'ENTRYPOINT_FAILED'))]
+fn test_create_rejects_max_below_min() {
+    let (game, _) = setup();
+    room(game, 10 * STRK, 5, 4);
+}
+
+#[test]
+#[should_panic(expected: ('start in the past', 'ENTRYPOINT_FAILED'))]
+fn test_create_rejects_start_in_the_past() {
+    let (game, _) = setup();
+    as_(owner());
+    game.create_round(NOW - 1, 10 * STRK, 2, 4);
+}
+
+#[test]
+#[should_panic(expected: ('start too far ahead', 'ENTRYPOINT_FAILED'))]
+fn test_create_rejects_start_past_the_lobby_lead() {
+    let (game, _) = setup();
+    as_(owner());
+    game.create_round(NOW + LEAD + 1, 10 * STRK, 2, 4);
+}
+
+#[test]
+fn test_create_accepts_the_edges_of_every_bound() {
+    let (game, _) = setup();
+    as_(owner());
+    let a = game.create_round(NOW, 1 * STRK, 2, 2);
+    let b = game.create_round(NOW + LEAD, 100 * STRK, 10, 10);
+    let ra = game.get_round(a);
+    let rb = game.get_round(b);
+    assert(ra.entry_fee == 1 * STRK && ra.min_players == 2 && ra.max_players == 2, 'room a');
+    assert(rb.entry_fee == 100 * STRK && rb.min_players == 10 && rb.max_players == 10, 'room b');
+    assert(rb.start_time == NOW + LEAD, 'start');
+    assert(game.round_count() == 2, 'count');
+}
+
+#[test]
+fn test_anyone_creates_and_auto_joins_as_player_zero() {
+    let (game, token) = setup();
+    let creator = player(5);
+    let before = token.balance_of(creator);
+    as_(creator);
+    let round = game.create_round(NOW + 600, 20 * STRK, 3, 6);
+    let r = game.get_round(round);
+    assert(r.status == STATUS_OPEN, 'open');
+    assert(r.creator == creator, 'creator');
+    assert(r.entry_fee == 20 * STRK, 'fee');
+    assert(r.min_players == 3 && r.max_players == 6, 'players');
+    assert(r.start_time == NOW + 600, 'start');
+    assert(r.player_count == 1, 'auto joined');
+    assert(r.pool == 20 * STRK, 'pool');
+    assert(game.player_at(round, 0) == creator, 'index 0');
+    let st = game.player_stats(round, creator);
+    assert(st.index_plus_one == 1 && st.paid == 20 * STRK, 'stats');
+    assert(before - token.balance_of(creator) == 20 * STRK, 'fee pulled');
+    assert(token.balance_of(game.contract_address) == 20 * STRK, 'escrow');
+    assert(game.live_rounds() == 1, 'live');
+    // Others join at the room's fee and take the next indexes.
+    as_(player(0));
+    game.join(round);
+    assert(game.player_at(round, 1) == player(0), 'index 1');
+    assert(game.get_round(round).pool == 40 * STRK, 'pool 40');
+}
+
+#[test]
+fn test_round_created_event_carries_the_room() {
+    let (game, _) = setup();
+    as_(player(5));
+    let round = game.create_round(NOW + 60, 7 * STRK, 2, 8);
+    match pop_log::<CurseGame::Event>(game.contract_address).unwrap() {
+        CurseGame::Event::RoundCreated(e) => {
+            assert(e.round == round, 'round');
+            assert(e.start_time == NOW + 60, 'start');
+            assert(e.creator == player(5), 'creator');
+            assert(e.entry_fee == 7 * STRK, 'fee');
+            assert(e.min_players == 2 && e.max_players == 8, 'players');
+        },
+        _ => panic!("expected RoundCreated"),
+    }
+    match pop_log::<CurseGame::Event>(game.contract_address).unwrap() {
+        CurseGame::Event::Joined(e) => {
+            assert(e.round == round && e.player == player(5) && e.index == 0, 'joined');
+        },
+        _ => panic!("expected Joined"),
+    }
+}
+
+#[test]
+#[should_panic(expected: ('already joined', 'ENTRYPOINT_FAILED'))]
+fn test_creator_cannot_join_twice() {
+    let (game, _) = setup();
+    as_(player(5));
+    let round = game.create_round(NOW, 10 * STRK, 2, 4);
+    game.join(round);
+}
+
+#[test]
+#[should_panic]
+fn test_creator_must_approve_the_fee() {
+    let (game, _) = setup();
+    as_(addr('unfunded'));
+    game.create_round(NOW, 10 * STRK, 2, 4);
+}
+
+#[test]
+fn test_owner_and_fate_create_without_joining() {
+    let (game, token) = setup();
+    as_(owner());
+    let a = game.create_round(NOW, 10 * STRK, 2, 4);
+    as_(fate());
+    let b = game.create_round(NOW, 10 * STRK, 2, 4);
+    let ra = game.get_round(a);
+    let rb = game.get_round(b);
+    assert(ra.player_count == 0 && ra.pool == 0 && ra.creator == owner(), 'owner room');
+    assert(rb.player_count == 0 && rb.pool == 0 && rb.creator == fate(), 'fate room');
+    assert(token.balance_of(game.contract_address) == 0, 'no escrow');
+    assert(game.player_stats(a, owner()).index_plus_one == 0, 'owner not a player');
+    assert(game.player_stats(b, fate()).index_plus_one == 0, 'fate not a player');
+    assert(game.live_rounds() == 2, 'live 2');
+}
+
+#[test]
+#[should_panic(expected: ('too many live rounds', 'ENTRYPOINT_FAILED'))]
+fn test_create_past_the_live_cap_panics() {
+    let (game, _) = setup();
+    room(game, 10 * STRK, 2, 4);
+    as_(player(5));
+    game.create_round(NOW, 10 * STRK, 2, 4);
+    room(game, 10 * STRK, 2, 4);
+    assert(game.live_rounds() == MAX_LIVE, 'at cap');
+    as_(player(6));
+    game.create_round(NOW, 10 * STRK, 2, 4);
+}
+
+#[test]
+fn test_house_rooms_ignore_the_live_cap() {
+    let (game, _) = setup();
+    as_(player(5));
+    game.create_round(NOW, 10 * STRK, 2, 4);
+    as_(player(6));
+    game.create_round(NOW, 10 * STRK, 2, 4);
+    as_(player(7));
+    game.create_round(NOW, 10 * STRK, 2, 4);
+    assert(game.live_rounds() == MAX_LIVE, 'players fill the cap');
+    room(game, 10 * STRK, 2, 4);
+    as_(fate());
+    game.create_round(NOW, 10 * STRK, 2, 4);
+    assert(game.live_rounds() == MAX_LIVE + 2, 'house still opens rooms');
+}
+
+#[test]
+#[should_panic(expected: ('you already have a live room', 'ENTRYPOINT_FAILED'))]
+fn test_one_live_room_per_creator() {
+    let (game, _) = setup();
+    as_(player(5));
+    game.create_round(NOW, 10 * STRK, 2, 4);
+    game.create_round(NOW, 10 * STRK, 2, 4);
+}
+
+#[test]
+fn test_creator_may_open_a_new_room_once_the_old_one_leaves_play() {
+    let (game, _) = setup();
+    as_(player(5));
+    let a = game.create_round(NOW + 600, 10 * STRK, 2, 4);
+    game.cancel_round(a);
+    let b = game.create_round(NOW + 600, 10 * STRK, 2, 4);
+    assert(game.get_round(b).creator == player(5), 'second room');
+    assert(game.live_rounds() == 1, 'one live');
+}
+
+#[test]
+fn test_submit_result_frees_a_slot() {
+    let (game, _, round) = playing_round(3);
+    room(game, 10 * STRK, 2, 4);
+    room(game, 10 * STRK, 2, 4);
+    assert(game.live_rounds() == 3, 'full');
+    finish(game, round, array![27 * STRK, 0, 0]);
+    assert(game.live_rounds() == 2, 'slot freed');
+    room(game, 10 * STRK, 2, 4);
+    assert(game.live_rounds() == 3, 'slot reused');
+}
+
+#[test]
+fn test_cancel_frees_a_slot_from_open_starting_and_playing() {
+    let (game, _) = setup();
+    // OPEN, cancelled by the owner
+    let a = room(game, 10 * STRK, 2, 4);
+    // STARTING, cancelled by the owner
+    let b = room(game, 10 * STRK, 2, 3);
+    join_all(game, b, 3);
+    as_(fate());
+    game.start_round(b, 'players', 3, 'secret');
+    assert(game.live_rounds() == 2, 'two live');
+    as_(owner());
+    game.cancel_round(a);
+    assert(game.live_rounds() == 1, 'open cancel frees');
+    game.cancel_round(b);
+    assert(game.live_rounds() == 0, 'starting cancel frees');
+    // PLAYING, cancelled by anyone after a stall
+    let c = room(game, 10 * STRK, 2, 3);
+    join_all(game, c, 3);
+    start_and_open(game, c, 3);
+    assert(game.get_round(c).status == STATUS_PLAYING, 'playing');
+    assert(game.live_rounds() == 1, 'one live');
+    let later = game.get_round(c).last_progress + 86400;
+    set_block_timestamp(later);
+    as_(player(4));
+    game.cancel_round(c);
+    assert(game.live_rounds() == 0, 'playing cancel frees');
+    // A cancelled round cannot be cancelled (or counted) again.
+    as_(owner());
+    game.create_round(later, 10 * STRK, 2, 4);
+    assert(game.live_rounds() == 1, 'new room');
+}
+
+#[test]
+#[should_panic(expected: ('cannot cancel', 'ENTRYPOINT_FAILED'))]
+fn test_cancelled_round_cannot_be_cancelled_again() {
+    let (game, _) = setup();
+    let a = room(game, 10 * STRK, 2, 4);
+    as_(owner());
+    game.cancel_round(a);
+    game.cancel_round(a);
+}
+
+#[test]
+fn test_freeze_then_resolve_does_not_double_decrement() {
+    let (game, _, round) = playing_round(3);
+    room(game, 10 * STRK, 2, 4);
+    assert(game.live_rounds() == 2, 'two live');
+    finish(game, round, array![27 * STRK, 0, 0]);
+    assert(game.live_rounds() == 1, 'left play once');
+    as_(owner());
+    game.freeze_round(round);
+    assert(game.live_rounds() == 1, 'freeze keeps');
+    game.resolve_round(round, 'bundle2', array![0, 27 * STRK, 0]);
+    assert(game.live_rounds() == 1, 'resolve keeps');
+}
+
+#[test]
+fn test_freeze_then_cancel_does_not_double_decrement() {
+    let (game, _, round) = playing_round(3);
+    room(game, 10 * STRK, 2, 4);
+    finish(game, round, array![27 * STRK, 0, 0]);
+    assert(game.live_rounds() == 1, 'left play once');
+    as_(owner());
+    game.freeze_round(round);
+    set_block_timestamp(game.get_round(round).last_progress + 3600);
+    as_(player(2));
+    game.cancel_round(round);
+    assert(game.get_round(round).status == STATUS_CANCELLED, 'cancelled');
+    assert(game.live_rounds() == 1, 'frozen cancel keeps');
+}
+
+#[test]
+fn test_creator_cancels_own_room_while_alone() {
+    let (game, token) = setup();
+    let creator = player(5);
+    let before = token.balance_of(creator);
+    as_(creator);
+    let round = game.create_round(NOW + 600, 10 * STRK, 2, 4);
+    game.cancel_round(round);
+    assert(game.get_round(round).status == STATUS_CANCELLED, 'cancelled');
+    assert(game.live_rounds() == 0, 'slot freed');
+    game.claim_refund(round);
+    assert(token.balance_of(creator) == before, 'fee back');
+}
+
+#[test]
+#[should_panic(expected: ('cannot cancel', 'ENTRYPOINT_FAILED'))]
+fn test_creator_cannot_cancel_once_others_join() {
+    let (game, _) = setup();
+    as_(player(5));
+    let round = game.create_round(NOW + 600, 10 * STRK, 2, 4);
+    as_(player(0));
+    game.join(round);
+    as_(player(5));
+    game.cancel_round(round);
+}
+
+#[test]
+#[should_panic(expected: ('cannot cancel', 'ENTRYPOINT_FAILED'))]
+fn test_stranger_cannot_cancel_an_open_room_early() {
+    let (game, _) = setup();
+    as_(player(5));
+    let round = game.create_round(NOW + 600, 10 * STRK, 2, 4);
+    as_(player(0));
+    game.cancel_round(round);
+}
+
+#[test]
+#[should_panic(expected: ('cannot cancel', 'ENTRYPOINT_FAILED'))]
+fn test_fate_room_with_one_player_is_not_fates_to_cancel() {
+    let (game, _) = setup();
+    as_(fate());
+    let round = game.create_round(NOW + 600, 10 * STRK, 2, 4);
+    as_(player(0));
+    game.join(round);
+    as_(fate());
+    game.cancel_round(round);
+}
+
+#[test]
+fn test_prices_use_one_division_at_the_end() {
+    let (game, _) = setup();
+    // Per-unit rounding would give 5 STRK + 1; the single division gives + 2.
+    let a = room(game, 10 * STRK + 4, 2, 4);
+    assert(game.pass_price(a, player(0), 2) == 5 * STRK + 2, 'pass rounding');
+    let b = room(game, 10 * STRK + 3, 2, 4);
+    // fee * 3000 * (2^2 - 1) / 10000 = 0.9 fee
+    assert(game.item_price(b, player(0), ITEM_CHARM, 2) == 9 * STRK + 2, 'charm rounding');
+    // fee * 3000 * 3 / 10000
+    assert(game.lantern_price(b, player(0), 3) == 9 * STRK + 2, 'lantern rounding');
+}
+
+#[test]
+fn test_two_rooms_with_different_fees_quote_proportional_prices() {
+    let (game, token) = setup();
+    let a = room(game, 10 * STRK, 2, 3);
+    let b = room(game, 50 * STRK, 2, 3);
+    let p = player(0);
+    assert(game.pass_price(a, p, 2) == 5 * STRK, 'a pass');
+    assert(game.pass_price(b, p, 2) == 25 * STRK, 'b pass');
+    assert(game.lantern_price(a, p, 1) == 3 * STRK, 'a lantern');
+    assert(game.lantern_price(b, p, 1) == 15 * STRK, 'b lantern');
+    assert(game.item_price(a, p, ITEM_CHARM, 2) == 9 * STRK, 'a charm');
+    assert(game.item_price(b, p, ITEM_CHARM, 2) == 45 * STRK, 'b charm');
+    assert(game.item_price(a, p, ITEM_MIRROR, 1) == 4 * STRK, 'a mirror');
+    assert(game.item_price(b, p, ITEM_MIRROR, 1) == 20 * STRK, 'b mirror');
+    // Joining and buying pull the room's own amounts.
+    join_all(game, b, 3);
+    assert(game.get_round(b).pool == 150 * STRK, 'b pool');
+    assert(game.player_stats(b, p).paid == 50 * STRK, 'b entry');
+    start_and_open(game, b, 3);
+    let before = token.balance_of(p);
+    as_(p);
+    game.buy_passes(b, 2);
+    game.buy_lanterns(b, 1);
+    game.buy_item(b, ITEM_MIRROR, 2);
+    assert(before - token.balance_of(p) == 25 * STRK + 15 * STRK + 60 * STRK, 'b purchases');
+}
+
+#[test]
+#[should_panic(expected: ('item limit', 'ENTRYPOINT_FAILED'))]
+fn test_third_charm_panics() {
+    let (game, _, round) = playing_round(3);
+    as_(player(0));
+    game.buy_item(round, ITEM_CHARM, 2);
+    game.buy_item(round, ITEM_CHARM, 1);
+}
+
+#[test]
+#[should_panic(expected: ('item limit', 'ENTRYPOINT_FAILED'))]
+fn test_third_mirror_panics() {
+    let (game, _, round) = playing_round(3);
+    as_(player(0));
+    game.buy_item(round, ITEM_MIRROR, 1);
+    game.buy_item(round, ITEM_MIRROR, 2);
+}
+
+#[test]
+#[should_panic(expected: ('lantern limit', 'ENTRYPOINT_FAILED'))]
+fn test_fourth_lantern_panics() {
+    let (game, _, round) = playing_round(3);
+    as_(player(0));
+    game.buy_lanterns(round, 3);
+    game.buy_lanterns(round, 1);
+}
+
+#[test]
+fn test_caps_are_per_player() {
+    let (game, _, round) = playing_round(3);
+    as_(player(0));
+    game.buy_item(round, ITEM_CHARM, 2);
+    game.buy_item(round, ITEM_MIRROR, 2);
+    game.buy_lanterns(round, 3);
+    game.buy_passes(round, 5);
+    as_(player(1));
+    game.buy_item(round, ITEM_CHARM, 2);
+    game.buy_item(round, ITEM_MIRROR, 2);
+    game.buy_lanterns(round, 3);
+    let st = game.player_stats(round, player(1));
+    assert(st.charms_bought == 2 && st.mirrors_bought == 2 && st.lanterns_bought == 3, 'player 1 caps');
+}
+
+#[test]
+#[should_panic(expected: ('unknown item', 'ENTRYPOINT_FAILED'))]
+fn test_buy_item_three_rejected() {
+    let (game, _, round) = playing_round(3);
+    as_(player(0));
+    game.buy_item(round, 3, 1);
+}
+
+#[test]
+#[should_panic]
+fn test_item_price_three_rejected() {
+    let (game, _, round) = playing_round(3);
+    game.item_price(round, player(0), 3, 1);
+}
+
+#[test]
+fn test_set_treasury_redirects_claims() {
+    let (game, token, round) = playing_round(3);
+    finish(game, round, array![20 * STRK, 5 * STRK, 2 * STRK]);
+    as_(owner());
+    game.set_treasury(addr('new treasury'));
+    assert(game.get_config().treasury == addr('new treasury'), 'stored');
+    set_block_timestamp(game.get_round(round).finalize_after);
+    as_(player(1));
+    game.claim_treasury(round);
+    assert(token.balance_of(addr('new treasury')) == 3 * STRK, 'new treasury paid');
+    assert(token.balance_of(treasury()) == 0, 'old treasury unpaid');
+}
+
+#[test]
+#[should_panic(expected: ('only owner', 'ENTRYPOINT_FAILED'))]
+fn test_set_treasury_only_owner() {
+    let (game, _) = setup();
+    as_(player(0));
+    game.set_treasury(player(0));
+}
+
+#[test]
+#[should_panic(expected: ('only owner', 'ENTRYPOINT_FAILED'))]
+fn test_set_treasury_not_fate() {
+    let (game, _) = setup();
+    as_(fate());
+    game.set_treasury(fate());
+}
+
+#[test]
+#[should_panic(expected: ('zero treasury', 'ENTRYPOINT_FAILED'))]
+fn test_set_treasury_rejects_zero() {
+    let (game, _) = setup();
+    as_(owner());
+    game.set_treasury(addr(0));
+}
+
+#[test]
+#[should_panic(expected: ('not enough players', 'ENTRYPOINT_FAILED'))]
+fn test_start_round_needs_the_room_minimum() {
+    let (game, _) = setup();
+    let round = room(game, 10 * STRK, 4, 6);
+    join_all(game, round, 3);
+    as_(fate());
+    game.start_round(round, 'players', 3, 'secret');
+}
+
+#[test]
+fn test_start_round_early_when_the_room_is_full() {
+    let (game, _) = setup();
+    as_(owner());
+    let round = game.create_round(NOW + 600, 10 * STRK, 2, 3);
+    join_all(game, round, 3);
+    as_(fate());
+    game.start_round(round, 'players', 3, 'secret');
+    assert(game.get_round(round).status == STATUS_STARTING, 'started early');
+}
+
+#[test]
+#[should_panic(expected: ('too early', 'ENTRYPOINT_FAILED'))]
+fn test_start_round_waits_when_the_room_is_not_full() {
+    let (game, _) = setup();
+    as_(owner());
+    let round = game.create_round(NOW + 600, 10 * STRK, 2, 4);
+    join_all(game, round, 3);
+    as_(fate());
+    game.start_round(round, 'players', 3, 'secret');
+}
+
+#[test]
+#[should_panic(expected: ('round full', 'ENTRYPOINT_FAILED'))]
+fn test_join_respects_the_room_maximum() {
+    let (game, _) = setup();
+    let round = room(game, 10 * STRK, 2, 3);
+    join_all(game, round, 4);
+}
+
+#[test]
+fn test_start_round_at_the_room_minimum_after_start_time() {
+    let (game, _) = setup();
+    let round = room(game, 10 * STRK, 4, 8);
+    join_all(game, round, 4);
+    as_(fate());
+    game.start_round(round, 'players', 4, 'secret');
+    assert(game.get_round(round).status == STATUS_STARTING, 'starting');
+}
+
+// Constructor bounds: every guard rejects a bad Config.
+fn bad_deploy(cfg: Config) {
+    deploy_game(cfg);
+}
+
+#[test]
+#[should_panic]
+fn test_constructor_rejects_floor_below_two() {
+    let t = deploy_token();
+    let mut cfg = base_config(t);
+    cfg.min_players_floor = 1;
+    bad_deploy(cfg);
+}
+
+#[test]
+#[should_panic]
+fn test_constructor_rejects_cap_below_floor() {
+    let t = deploy_token();
+    let mut cfg = base_config(t);
+    cfg.max_players_cap = 1;
+    bad_deploy(cfg);
+}
+
+#[test]
+#[should_panic]
+fn test_constructor_rejects_zero_min_fee() {
+    let t = deploy_token();
+    let mut cfg = base_config(t);
+    cfg.min_entry_fee = 0;
+    bad_deploy(cfg);
+}
+
+#[test]
+#[should_panic]
+fn test_constructor_rejects_max_fee_below_min() {
+    let t = deploy_token();
+    let mut cfg = base_config(t);
+    cfg.max_entry_fee = cfg.min_entry_fee - 1;
+    bad_deploy(cfg);
+}
+
+#[test]
+#[should_panic]
+fn test_constructor_rejects_zero_live_rounds() {
+    let t = deploy_token();
+    let mut cfg = base_config(t);
+    cfg.max_live_rounds = 0;
+    bad_deploy(cfg);
+}
+
+#[test]
+#[should_panic]
+fn test_constructor_rejects_zero_lobby_lead() {
+    let t = deploy_token();
+    let mut cfg = base_config(t);
+    cfg.max_lobby_lead = 0;
+    bad_deploy(cfg);
+}
+
+#[test]
+#[should_panic]
+fn test_constructor_rejects_zero_cancel_grace() {
+    let t = deploy_token();
+    let mut cfg = base_config(t);
+    cfg.cancel_grace = 0;
+    bad_deploy(cfg);
 }

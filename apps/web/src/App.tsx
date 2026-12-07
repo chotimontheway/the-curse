@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { api, streamRound } from './api.ts';
-import type { Info, PrivateSnapshot, PublicSnapshot, RoundListItem } from './api.ts';
+import { api, streamRound, waitForRound, isHouseCreator, friendlyCreateError } from './api.ts';
+import type { Info, PrivateSnapshot, PublicSnapshot, RoomBounds, RoundListItem } from './api.ts';
 import { devWallet, ensureSession, hasSession, clearSession, readAuth, starknetWallet, resetDevWallet } from './wallet.ts';
-import type { Wallet } from './wallet.ts';
+import type { CreateRoomParams, Wallet } from './wallet.ts';
 import { Logo } from './Sigil.tsx';
 import { Lobby } from './Lobby.tsx';
 import { RoundView } from './RoundView.tsx';
@@ -32,6 +32,7 @@ function useHashRoute(): [string | null, (id: string | null) => void] {
 export function App() {
   const [info, setInfo] = useState<Info | null>(null);
   const [rounds, setRounds] = useState<RoundListItem[]>([]);
+  const [rooms, setRooms] = useState<RoomBounds | null>(null);
   const [roundId, go] = useHashRoute();
   const [wallet, setWallet] = useState<Wallet | null>(null);
   const [snap, setSnap] = useState<PublicSnapshot | null>(null);
@@ -52,13 +53,18 @@ export function App() {
     api.info().then((i) => {
       setHouse(i.houseAddresses ?? []);
       setInfo(i);
+      setRooms(i.rooms ?? null);
       if (i.mode === 'local') setWallet(devWallet());
     }).catch((e) => setError(`Cannot reach the game server: ${e.message}`));
   }, []);
 
   useEffect(() => {
     if (!info) return;
-    const load = () => api.rounds().then(setRounds).catch(() => {});
+    // The live-room count changes as rooms are created and finish: keep it fresh with the list.
+    const load = () => {
+      api.rounds().then(setRounds).catch(() => {});
+      api.info().then((i) => i.rooms && setRooms(i.rooms)).catch(() => {});
+    };
     load();
     const t = setInterval(load, 4000);
     return () => clearInterval(t);
@@ -142,7 +148,10 @@ export function App() {
       return;
     }
     try {
-      await w.join(id);
+      // Each room has its own fee: take it from the list, the open round, or the server.
+      const fee = rounds.find((r) => r.id === id)?.entryFee ?? (snap?.roundId === id ? snap.chain?.entryFee : undefined) ?? (await api.round(id)).chain?.entryFee;
+      if (!fee) throw new Error('could not read the entry fee of this room');
+      await w.join(id, fee);
       toast('You joined the round. Sign in to play.', 'good');
       go(id);
       setRounds(await api.rounds());
@@ -154,6 +163,39 @@ export function App() {
       }
     } catch (e) {
       toast((e as Error).message, 'bad');
+    }
+  };
+
+  // Create a room. The creator joins it automatically, so the same sign-in
+  // follows. The contract owner and Fate create it without a seat: no sign-in.
+  const create = async (p: CreateRoomParams): Promise<boolean> => {
+    if (!info || !wallet) return false;
+    const houseWallet = isHouseCreator(info, wallet.address);
+    try {
+      toast(wallet.kind === 'dev' ? 'Opening the room...' : houseWallet ? 'Confirm the new room in your wallet' : 'Confirm the fee and the new room in your wallet', 'info');
+      const id = await wallet.createRoom(p);
+      // The server may pick up a room created on-chain a few seconds later.
+      if (!(await waitForRound(id, 30_000))) {
+        toast(`Room ${id} was created, but the game server does not show it yet. Find it in the lobby in a moment.`, 'bad');
+        api.rounds().then(setRounds).catch(() => {});
+        return true;
+      }
+      toast(houseWallet ? `Room ${id} is open. This wallet has no seat in it.` : `Room ${id} is open and you have a seat. Sign in to play.`, 'good');
+      go(id);
+      api.rounds().then(setRounds).catch(() => {});
+      api.info().then((i) => i.rooms && setRooms(i.rooms)).catch(() => {});
+      if (!houseWallet) {
+        try {
+          await ensureSession(info, id, wallet);
+          setSignedIn(true);
+        } catch (e) {
+          toast(`Room created, but sign in failed: ${(e as Error).message}`, 'bad');
+        }
+      }
+      return true;
+    } catch (e) {
+      toast(friendlyCreateError((e as Error).message), 'bad');
+      return false;
     }
   };
 
@@ -201,7 +243,7 @@ export function App() {
         ) : roundId ? (
           <div className="boot"><Logo size={84} /><p className="muted">Opening round {roundId}...</p></div>
         ) : (
-          <Lobby info={info} rounds={rounds} wallet={wallet} onOpen={go} onJoin={join} onHowTo={() => setHowTo(true)} toast={toast} />
+          <Lobby info={info} rooms={rooms} rounds={rounds} wallet={wallet} onOpen={go} onJoin={join} onCreate={create} onConnect={connect} onHowTo={() => setHowTo(true)} toast={toast} />
         )}
       </main>
 

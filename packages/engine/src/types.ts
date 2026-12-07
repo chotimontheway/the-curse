@@ -1,5 +1,5 @@
 export type Role = 'none' | 'seer' | 'carrier';
-export type ItemKind = 'charm' | 'mirror' | 'smoke' | 'antidote';
+export type ItemKind = 'charm' | 'mirror' | 'antidote';
 export type CreditKind = 'pass' | 'lantern' | ItemKind;
 export type EventKind = 'bloodMoon' | 'fog' | 'whirlwind' | 'nightMarket' | 'freePassage';
 
@@ -13,8 +13,10 @@ export interface PlayerState {
   lanterns: number;
   lanternsBought: number;
   items: Record<ItemKind, number>;
-  charmUntil: number; // protected while epoch <= charmUntil
+  bought: { charm: number; mirror: number }; // credited purchases, for the caps
+  charmUntil: number; // warded while epoch <= charmUntil (curses that arrive by chance)
   mirrorUntil: number; // mirror armed while epoch <= mirrorUntil
+  shieldUntil: number; // after an Antidote: nothing lands on this player, passes included
   hunterPoints: number;
   ghostPoints: number;
   role: Role;
@@ -71,10 +73,9 @@ export type PrivateNote =
   | { t: 'lantern'; target: number; holds: boolean }
   | { t: 'accusation'; target: number; correct: boolean }
   | { t: 'passesChanged'; delta: number; reason: 'accused' | 'darkness' | 'seer' | 'credit' }
-  | { t: 'mirrorUsed' }
-  | { t: 'antidoteUsed' }
+  | { t: 'mirrorUsed'; from: number } // the bounced pass came from this player
+  | { t: 'antidoteUsed'; held: boolean } // whether the drinker held a curse
   | { t: 'carrierSaved' } // a curse burned out on this carrier; the protection is spent
-  | { t: 'itemReturned'; item: ItemKind; reason: 'listHidden' }
   | { t: 'prediction'; target: number; correct: boolean }
   | { t: 'rejected'; action: Action['t']; reason: string };
 

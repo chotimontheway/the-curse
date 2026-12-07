@@ -9,8 +9,11 @@ export interface ChainRound {
   startTime: number; // unix seconds
   players: string[]; // in join order
   pool: bigint; // token smallest unit
+  // The room, as created on-chain.
+  entryFee: bigint; // wei
   minPlayers: number;
   maxPlayers: number;
+  creator: string;
   openTime: number; // unix seconds, 0 until the round opens
   openEpoch: number;
   committed: boolean; // the open epoch's batch is committed: the shop is shut
@@ -23,7 +26,7 @@ export interface ChainRound {
   antidoteWinner: string | null;
 }
 
-export type PurchaseKind = 'pass' | 'lantern' | 'charm' | 'mirror' | 'smoke' | 'antidote';
+export type PurchaseKind = 'pass' | 'lantern' | 'charm' | 'mirror' | 'antidote';
 
 export interface Purchase {
   ref: string; // `${roundId}:${seq}`, unique per round
@@ -37,12 +40,14 @@ export interface Purchase {
   cost: bigint;
 }
 
+// Cost of the next one of each kind in wei, Night Market included.
 export interface Prices {
-  passes: bigint; // cost of the next 1
+  passes: bigint;
   lantern: bigint;
   charm: bigint;
   mirror: bigint;
-  smoke: bigint;
+  charmsBought: number;
+  mirrorsBought: number;
 }
 
 // What the contract knows about one player in one round.
@@ -55,6 +60,8 @@ export interface PlayerChain {
   antidoteDeposit: bigint;
   antidoteBid: bigint;
   antidoteWithdrawn: boolean;
+  charmsBought: number;
+  mirrorsBought: number;
 }
 
 // Seconds, from the contract config.
@@ -67,13 +74,26 @@ export interface ChainTiming {
   antidoteRevealEnd: number;
 }
 
+// What a creator may choose for a new room, and how many rooms are in play.
+export interface RoomBounds {
+  minEntryFee: bigint; // wei
+  maxEntryFee: bigint; // wei
+  minPlayersFloor: number;
+  maxPlayersCap: number;
+  maxLiveRounds: number;
+  maxLobbyLead: number; // seconds
+  liveRounds: number;
+}
+
 export interface ChainAdapter {
   readonly mode: 'local' | 'starknet';
   readonly chainId: string;
   readonly timing: ChainTiming;
   listRoundIds(): Promise<string[]>;
   getRound(id: string, maxAgeMs?: number): Promise<ChainRound>;
-  createRound(startTime: number): Promise<string>;
+  // Fate creates a room without joining it. Returns the new round id.
+  createRound(startTime: number, entryFee: bigint, minPlayers: number, maxPlayers: number): Promise<string>;
+  rooms(maxAgeMs?: number): Promise<RoomBounds>;
   // Fate calls. Each returns once the transaction is accepted.
   startRound(id: string, playersHash: string, playerCount: number, secretCommit: string): Promise<void>;
   setupSeed(id: string): Promise<string>; // waits until the setup randomness is readable

@@ -65,14 +65,17 @@ function freshFuse(cfg: GameConfig, rng: Rng): number {
   return rng.range(cfg.fuseMinStart, cfg.fuseMaxStart);
 }
 
-function targetCurseCount(cfg: GameConfig, survivors: number): number {
+// Darkness keeps at least darknessCurses curses while survivors allow, so the
+// endgame does not drag on with a single curse.
+function targetCurseCount(cfg: GameConfig, survivors: number, darkness: boolean): number {
   if (survivors < 2) return 0;
-  return Math.min(survivors - 1, Math.ceil(survivors / cfg.curseDivisor));
+  const base = Math.ceil(survivors / cfg.curseDivisor);
+  return Math.min(survivors - 1, darkness ? Math.max(base, cfg.darknessCurses) : base);
 }
 
-function curseCap(cfg: GameConfig, survivors: number): number {
+function curseCap(cfg: GameConfig, survivors: number, darkness: boolean): number {
   if (survivors < 2) return 0;
-  return Math.min(survivors - 1, Math.ceil(survivors / cfg.curseCapDivisor));
+  return Math.max(targetCurseCount(cfg, survivors, darkness), Math.min(survivors - 1, Math.ceil(survivors / cfg.curseCapDivisor)));
 }
 
 function newPlayer(index: number, addr: string, cfg: GameConfig): PlayerState {
@@ -85,9 +88,11 @@ function newPlayer(index: number, addr: string, cfg: GameConfig): PlayerState {
     passesBought: 0,
     lanterns: 0,
     lanternsBought: 0,
-    items: { charm: 0, mirror: 0, smoke: 0, antidote: 0 },
+    items: { charm: 0, mirror: 0, antidote: 0 },
+    bought: { charm: 0, mirror: 0 },
     charmUntil: -1,
     mirrorUntil: -1,
+    shieldUntil: -1,
     hunterPoints: 0,
     ghostPoints: 0,
     role: 'none',
@@ -97,13 +102,19 @@ function newPlayer(index: number, addr: string, cfg: GameConfig): PlayerState {
   };
 }
 
-// Players a new or moved curse may land on: alive, not holding one, not charmed.
-// Falls back to ignoring charms only if every candidate is charmed.
-function landingSpots(s: RoundState, e: number, exclude: number[] = []): number[] {
+const shielded = (p: PlayerState, e: number) => p.shieldUntil >= e;
+const warded = (p: PlayerState, e: number) => p.charmUntil >= e || shielded(p, e);
+
+// Players a curse that arrives by chance (new curse, split, Antidote redirect)
+// may land on: alive, not holding one, not warded by a Charm or an Antidote.
+// 'optional' placements (splits, extra curses) never pass a ward. A 'needed'
+// placement (the round's last curse, an Antidote redirect) may land on a
+// charmed player when every candidate is warded, but never on a shielded one.
+function landingSpots(s: RoundState, e: number, mode: 'optional' | 'needed', exclude: number[] = []): number[] {
   const held = holderMap(s);
-  const open = aliveIndices(s).filter((i) => !held.has(i) && !exclude.includes(i));
-  const uncharmed = open.filter((i) => s.players[i].charmUntil < e);
-  return uncharmed.length > 0 ? uncharmed : open;
+  const open = aliveIndices(s).filter((i) => !held.has(i) && !exclude.includes(i) && !shielded(s.players[i], e));
+  const free = open.filter((i) => !warded(s.players[i], e));
+  return free.length > 0 || mode === 'optional' ? free : open;
 }
 
 function dealCards(s: RoundState, rng: Rng): void {
@@ -120,7 +131,6 @@ function dealCards(s: RoundState, rng: Rng): void {
 }
 
 interface ListExtras {
-  smokes: number[]; // one entry per Smoke used
   haunts: number[]; // haunt targets, in submission order
 }
 
@@ -137,10 +147,6 @@ function buildRiskList(s: RoundState, cfg: GameConfig, nextEpoch: number, extras
   for (const d of rng.sample(nonHolders, size - holders.length)) listed.add(d);
 
   const extraRng = Rng.from(seed, s.roundId, nextEpoch, 'listExtras');
-  for (const _smoke of extraRng.shuffle(extras.smokes)) {
-    const free = alive.filter((i) => !listed.has(i));
-    for (const d of extraRng.sample(free, cfg.smokeDecoys)) listed.add(d);
-  }
   const hauntCap = Math.floor((cfg.ghostHauntCapPct * size) / 100);
   let added = 0;
   for (const target of extraRng.shuffle(extras.haunts)) {
@@ -196,7 +202,7 @@ export function createRound(roundId: string, addrs: string[], seed: string, cfg:
     });
   }
 
-  const n = targetCurseCount(cfg, addrs.length);
+  const n = targetCurseCount(cfg, addrs.length, false);
   for (const holder of rng.sample(s.players.map((p) => p.index), n)) {
     s.curses.push({ id: s.nextCurseId++, holder, fuse: freshFuse(cfg, rng), lastMoveEpoch: -10, unmovedEpochs: 0 });
   }
@@ -204,7 +210,7 @@ export function createRound(roundId: string, addrs: string[], seed: string, cfg:
     s.nextEventEpoch = cfg.eventEveryEpochs + rng.range(-cfg.eventJitterEpochs, cfg.eventJitterEpochs);
   }
   dealCards(s, Rng.from(key, roundId, 0, 'cards'));
-  publishList(s, buildRiskList(s, cfg, 0, { smokes: [], haunts: [] }, key));
+  publishList(s, buildRiskList(s, cfg, 0, { haunts: [] }, key));
   return s;
 }
 
@@ -253,6 +259,7 @@ export function nextState(
       p.lanternsBought += a.qty;
     } else {
       p.items[a.kind] += a.qty;
+      if (a.kind === 'charm' || a.kind === 'mirror') p.bought[a.kind] += a.qty;
     }
     note(a.p, { t: 'passesChanged', delta: a.kind === 'pass' ? a.qty : 0, reason: 'credit' });
   }
@@ -266,7 +273,6 @@ export function nextState(
 
   // 3. Items, one use of each kind per player per epoch.
   const usedItem = new Set<string>();
-  const smokes: number[] = [];
   const cured: number[] = [];
   for (const a of byType('useItem')) {
     const p = player(a.p);
@@ -278,18 +284,23 @@ export function nextState(
     p.items[a.item] -= 1;
     if (a.item === 'charm') p.charmUntil = e + cfg.charmEpochs - 1;
     else if (a.item === 'mirror') p.mirrorUntil = e + cfg.mirrorEpochs - 1;
-    else if (a.item === 'smoke') smokes.push(a.p);
-    else if (a.item === 'antidote') cured.push(a.p);
+    else if (a.item === 'antidote') {
+      cured.push(a.p);
+      // Nothing lands on the drinker for the rest of this epoch and the whole
+      // next one, passes included.
+      p.shieldUntil = e + 1;
+    }
   }
   // The Antidote lifts the curse off the drinker and it finds a new victim at
   // random, fuse unchanged. The number of curses never changes, so the public
   // counter cannot tell anyone whether the (publicly known) winner held one.
+  // Only the drinker learns whether there was a curse to lift.
   const cureRng = Rng.from(R, s.roundId, e, 'antidote');
   for (const pi of cured) {
-    note(pi, { t: 'antidoteUsed' });
     const c = s.curses.find((x) => x.holder === pi);
+    note(pi, { t: 'antidoteUsed', held: !!c });
     if (!c) continue;
-    const spots = landingSpots(s, e, [pi]);
+    const spots = landingSpots(s, e, 'needed', [pi]);
     if (spots.length === 0) {
       s.curses = s.curses.filter((x) => x !== c);
       continue;
@@ -334,9 +345,9 @@ export function nextState(
       p.passes += 1;
       p.hunterPoints += 1;
     } else {
+      // A wrong accusation burns the stake: nobody receives it, so a player
+      // cannot move passes between seats they control.
       p.passes -= 1;
-      target.passes += 1;
-      note(a.target, { t: 'passesChanged', delta: 1, reason: 'accused' });
     }
     note(a.p, { t: 'accusation', target: a.target, correct });
   }
@@ -402,7 +413,7 @@ export function nextState(
     const rng = Rng.from(R, s.roundId, e, 'whirlwind');
     for (const c of [...s.curses].sort((a, b) => a.id - b.id)) {
       const held = holderMap(s);
-      const options = aliveIndices(s).filter((i) => i !== c.holder && !held.has(i) && s.players[i].charmUntil < e);
+      const options = aliveIndices(s).filter((i) => i !== c.holder && !held.has(i) && !warded(s.players[i], e));
       if (options.length === 0) continue;
       c.holder = rng.pick(options);
       c.lastMoveEpoch = e;
@@ -442,23 +453,26 @@ export function nextState(
 
   // 10. Unmoved curses split.
   const survivors = aliveIndices(s).length;
+  const darkNow = s.darkness || (!s.ended && survivors <= cfg.darknessAt);
   const splitRng = Rng.from(R, s.roundId, e, 'split');
   for (const c of [...s.curses].sort((a, b) => a.id - b.id)) {
     c.unmovedEpochs = c.lastMoveEpoch === e ? 0 : c.unmovedEpochs + 1;
     if (c.unmovedEpochs < cfg.splitAfterEpochs) continue;
     c.unmovedEpochs = 0;
-    if (s.curses.length >= curseCap(cfg, survivors)) continue;
-    const options = landingSpots(s, e);
+    if (s.curses.length >= curseCap(cfg, survivors, darkNow)) continue;
+    const options = landingSpots(s, e, 'optional');
     if (options.length === 0) continue;
     s.curses.push({ id: s.nextCurseId++, holder: splitRng.pick(options), fuse: freshFuse(cfg, splitRng), lastMoveEpoch: e, unmovedEpochs: 0 });
   }
 
-  // 11. Respawn after explosions (or if no curse is left at all).
-  if (eliminated.length > 0 || exploding.length > 0 || s.curses.length === 0) {
-    const target = targetCurseCount(cfg, survivors);
+  // 11. Respawn after explosions (or if no curse is left at all), and top up
+  // to the Darkness minimum once Darkness has fallen.
+  const target = targetCurseCount(cfg, survivors, darkNow);
+  if (eliminated.length > 0 || exploding.length > 0 || s.curses.length === 0 || (darkNow && s.curses.length < target)) {
     const rng = Rng.from(R, s.roundId, e, 'spawn');
     while (s.curses.length < target) {
-      const options = landingSpots(s, e);
+      // Wards hold unless the round would be left with no curse at all.
+      const options = landingSpots(s, e, s.curses.length === 0 ? 'needed' : 'optional');
       if (options.length === 0) break;
       s.curses.push({ id: s.nextCurseId++, holder: rng.pick(options), fuse: freshFuse(cfg, rng), lastMoveEpoch: e, unmovedEpochs: 0 });
     }
@@ -522,15 +536,8 @@ export function nextState(
     s.riskHistory[next] = null;
   } else {
     dealCards(s, Rng.from(R, s.roundId, next, 'cards'));
-    const list = buildRiskList(s, cfg, next, { smokes, haunts }, R);
+    const list = buildRiskList(s, cfg, next, { haunts }, R);
     publishList(s, list);
-    if (list === null) {
-      // Smoke only works on a published list: give it back.
-      for (const pi of smokes) {
-        s.players[pi].items.smoke += 1;
-        note(pi, { t: 'itemReturned', item: 'smoke', reason: 'listHidden' });
-      }
-    }
   }
 
   const publicLog: PublicEpochLog = {
@@ -562,9 +569,10 @@ function moveCurse(
   note: (p: number, n: PrivateNote) => void,
 ): void {
   const held = holderMap(s);
+  // A Charm does not stop a pass. An Antidote shield does.
   const eligible = (i: number) => {
     const p = s.players[i];
-    return !!p && p.alive && i !== from && !held.has(i) && p.charmUntil < e;
+    return !!p && p.alive && i !== from && !held.has(i) && !shielded(p, e);
   };
   let target = preferred.find(eligible);
   if (target === undefined) {
@@ -577,7 +585,7 @@ function moveCurse(
   const t = s.players[target];
   if (t.mirrorUntil >= e) {
     t.mirrorUntil = -1;
-    note(target, { t: 'mirrorUsed' });
+    note(target, { t: 'mirrorUsed', from });
     return; // bounced back: the passer keeps it, and a bounce is not a pass, so the fuse stays
   }
   // Each time a curse is passed on, its fuse shrinks.

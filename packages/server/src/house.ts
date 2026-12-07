@@ -2,7 +2,10 @@
 // waits in a lobby that is short of the minimum, house wallets join so the
 // round can start, then play through BotManager like any bot: public
 // information plus their own private view only. After the round they claim
-// their payout or refund. A daily cap keeps gas spending bounded.
+// their payout or refund. A daily cap keeps gas spending bounded. Each room
+// is joined at its own entry fee, and only rooms whose minimum is at most
+// maxMin are filled, so one big room cannot drain the house wallets.
+// Never on mainnet: the constructor refuses SN_MAIN.
 import fs from 'node:fs';
 import path from 'node:path';
 import { Account, RpcProvider, uint256 } from 'starknet';
@@ -20,7 +23,8 @@ interface HouseOptions {
   chain: ChainAdapter;
   gameAddress: string;
   tokenAddress: string;
-  entryFee: bigint;
+  chainId: string;
+  maxMin: number; // fill only rooms with minPlayers <= this
   wallets: HouseWallet[];
   stateFile: string;
   dailyRounds: number;
@@ -39,6 +43,7 @@ export class House {
   readonly addresses: string[];
 
   constructor(o: HouseOptions) {
+    if (o.chainId === 'SN_MAIN') throw new Error('house players are refused on mainnet');
     this.o = o;
     this.addresses = o.wallets.map((w) => normalizeAddress(w.address));
     if (fs.existsSync(o.stateFile)) {
@@ -98,14 +103,16 @@ export class House {
     const real = players.filter((a) => !this.isHouse(a));
     const need = cr.minPlayers - players.length;
     if (real.length === 0 || need <= 0) return false;
+    if (cr.minPlayers > this.o.maxMin) return false;
+    const entryFee = cr.entryFee;
     if (!this.filled.some((f) => f.id === r.roundId)) {
       const recent = this.filled.filter((f) => Date.now() - f.at < DAY).length;
       if (recent >= this.o.dailyRounds) return false;
     }
     for (const w of this.o.wallets) {
       if (players.includes(normalizeAddress(w.address))) continue;
-      if ((await this.balance(w.address)) < this.o.entryFee + FEE_MARGIN) continue;
-      const fee = uint256.bnToUint256(this.o.entryFee);
+      if ((await this.balance(w.address)) < entryFee + FEE_MARGIN) continue;
+      const fee = uint256.bnToUint256(entryFee);
       const tx = await this.run(w, [
         { contractAddress: this.o.tokenAddress, entrypoint: 'approve', calldata: [this.o.gameAddress, String(fee.low), String(fee.high)] },
         { contractAddress: this.o.gameAddress, entrypoint: 'join', calldata: [r.roundId] },

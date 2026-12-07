@@ -3,10 +3,19 @@ import type { TypedData } from 'starknet';
 import { sessionTypedData, signHash, publicKeyOf, starkKeyOf, readMessageHash, actionMessageHash } from '@curse/protocol';
 import { actionHash } from '@curse/engine';
 import type { Action } from '@curse/engine';
-import { api } from './api.ts';
+import { api, parseStrk, isHouseCreator } from './api.ts';
 import type { Info } from './api.ts';
 
-export type BuyKind = 'pass' | 'lantern' | 'charm' | 'mirror' | 'smoke';
+export type BuyKind = 'pass' | 'lantern' | 'charm' | 'mirror';
+
+// A new room. The creator joins it automatically and pays its entry fee, unless
+// it is the contract owner or Fate: they create rooms without a seat.
+export interface CreateRoomParams {
+  entryFee: string; // STRK, exact decimal string
+  minPlayers: number;
+  maxPlayers: number;
+  startInSeconds: number; // the room cannot start before this, even when full
+}
 
 export interface Wallet {
   kind: 'dev' | 'starknet';
@@ -14,7 +23,8 @@ export interface Wallet {
   label: string;
   signTypedData(td: TypedData): Promise<string[]>;
   walletPublicKey?: string;
-  join(roundId: string): Promise<void>;
+  join(roundId: string, feeWei: string): Promise<void>;
+  createRoom(p: CreateRoomParams): Promise<string>;
   buy(roundId: string, kind: BuyKind, qty: number): Promise<void>;
   antidoteBid(roundId: string, bidStrk: number, depositStrk: number): Promise<void>;
   antidoteReveal?(roundId: string, bidHash: string): Promise<void>;
@@ -47,6 +57,10 @@ export function devWallet(): Wallet {
     async join(roundId) {
       await api.devJoin(roundId, address);
     },
+    async createRoom(p) {
+      const out = await api.devCreateRoom({ player: address, entryFee: p.entryFee, minPlayers: p.minPlayers, maxPlayers: p.maxPlayers, startInSeconds: p.startInSeconds });
+      return String(out.roundId);
+    },
     async buy(roundId, kind, qty) {
       await api.devBuy({ roundId, kind, qty, ...readAuth(roundId, address) });
     },
@@ -63,7 +77,8 @@ export function resetDevWallet(): void {
 
 // ---------- Starknet wallet (Ready, Braavos, Xverse...) ----------
 
-const ITEM_ID: Record<string, number> = { charm: 1, mirror: 2, smoke: 3 };
+// Must match the contract's buy_item / item_price ids and the server's KIND map.
+const ITEM_ID: Record<'charm' | 'mirror', number> = { charm: 1, mirror: 2 };
 const toWei = (strk: number) => BigInt(Math.round(strk * 1000)) * 10n ** 15n;
 
 // Sealed Antidote bids live only in this browser until revealed. Every bid
@@ -93,16 +108,25 @@ export async function starknetWallet(info: Info, rpcUrl: string): Promise<Wallet
   const game = info.gameAddress!;
   const token = info.tokenAddress!;
   const approve = (amount: bigint) => ({ contractAddress: token, entrypoint: 'approve', calldata: CallData.compile({ spender: game, amount: cairo.uint256(amount) }) });
-  const run = async (calls: { contractAddress: string; entrypoint: string; calldata: unknown }[]) => {
+  const run = async (calls: { contractAddress: string; entrypoint: string; calldata: unknown }[]): Promise<TxReceipt> => {
     const { transaction_hash } = await account.execute(calls as never);
-    const receipt = (await provider.waitForTransaction(transaction_hash)) as unknown as { execution_status?: string; revert_reason?: string };
+    const receipt = (await provider.waitForTransaction(transaction_hash)) as unknown as TxReceipt;
     if (receipt.execution_status && receipt.execution_status !== 'SUCCEEDED') {
       // Cairo revert reasons carry the short string from the assert, for example 'epoch resolving, retry'.
       const m = (receipt.revert_reason ?? '').match(/'([^']{3,40})'/);
       throw new Error(`transaction reverted${m ? `: ${m[1]}` : ''}`);
     }
+    return receipt;
   };
   const address = num.toHex(BigInt(account.address));
+  const ROUND_CREATED = BigInt(hash.getSelectorFromName('RoundCreated'));
+  const sameAddr = (a: string | undefined, b: string) => {
+    try {
+      return a !== undefined && BigInt(a) === BigInt(b);
+    } catch {
+      return false;
+    }
+  };
   return {
     kind: 'starknet',
     address,
@@ -113,13 +137,40 @@ export async function starknetWallet(info: Info, rpcUrl: string): Promise<Wallet
       const rs = sig as { r: bigint; s: bigint };
       return [num.toHex(rs.r), num.toHex(rs.s)];
     },
-    async join(roundId) {
-      const fee = BigInt(info.config.entryFee) * 10n ** 18n;
+    async join(roundId, feeWei) {
+      // Every room has its own fee; approve exactly that, in wei from the server.
+      const fee = BigInt(feeWei);
+      if (!(fee > 0n)) throw new Error('unknown entry fee for this room');
       await run([approve(fee), { contractAddress: game, entrypoint: 'join', calldata: CallData.compile({ round: roundId }) }]);
     },
+    async createRoom(p) {
+      const fee = parseStrk(p.entryFee);
+      // The contract wants now <= start_time <= now + max_lobby_lead, judged at the
+      // block that runs the transaction, so keep a margin on both sides.
+      const lead = info.rooms?.maxLobbyLead ?? 6 * 3600;
+      const delay = Math.max(60, Math.min(p.startInSeconds, lead - 120));
+      const startTime = Math.floor(Date.now() / 1000) + delay;
+      const before = Date.now();
+      const create = { contractAddress: game, entrypoint: 'create_round', calldata: CallData.compile({ start_time: startTime, entry_fee: cairo.uint256(fee), min_players: p.minPlayers, max_players: p.maxPlayers }) };
+      // The owner and Fate take no seat and pay no fee: no approval for them.
+      const receipt = await run(isHouseCreator(info, address) ? [create] : [approve(fee), create]);
+      // RoundCreated: keys [selector, round], data [start_time, creator, fee.low, fee.high, min, max].
+      for (const ev of receipt.events ?? []) {
+        if (!sameAddr(ev.from_address, game) || !ev.keys?.length || BigInt(ev.keys[0]) !== ROUND_CREATED || ev.keys.length < 2) continue;
+        if (ev.data && ev.data.length >= 2 && !sameAddr(ev.data[1], address)) continue;
+        return BigInt(ev.keys[1]).toString();
+      }
+      // Fallback: the server's list, newest room created by this wallet.
+      for (let i = 0; i < 15; i++) {
+        const mine = (await api.rounds().catch(() => [])).filter((r) => sameAddr(r.creator, address) && r.phase === 'lobby' && r.startTime >= Math.floor(before / 1000));
+        if (mine.length) return mine.sort((a, b) => Number(BigInt(b.id) - BigInt(a.id)))[0].id;
+        await new Promise((r) => setTimeout(r, 2000));
+      }
+      throw new Error('the room was created, but its number is not known yet: find it in the lobby');
+    },
     async buy(roundId, kind, qty) {
-      // Read the price from the contract right before buying: prices double after
-      // each purchase and halve during a Night Market.
+      // Read the price from the contract right before buying: it depends on the
+      // room's fee and on what you already bought, and halves during a Night Market.
       const view = kind === 'pass' ? ['pass_price', [roundId, address, qty]] : kind === 'lantern' ? ['lantern_price', [roundId, address, qty]] : ['item_price', [roundId, address, ITEM_ID[kind], qty]];
       const out = await provider.callContract({ contractAddress: game, entrypoint: view[0] as string, calldata: (view[1] as (string | number)[]).map((x) => num.toHex(x)) });
       const cost = BigInt(out[0]) + (BigInt(out[1]) << 128n);
@@ -160,6 +211,12 @@ export async function starknetWallet(info: Info, rpcUrl: string): Promise<Wallet
       await run([{ contractAddress: game, entrypoint: 'cancel_round', calldata: CallData.compile({ round: roundId }) }]);
     },
   };
+}
+
+interface TxReceipt {
+  execution_status?: string;
+  revert_reason?: string;
+  events?: { from_address?: string; keys?: string[]; data?: string[] }[];
 }
 
 // ---------- session keys ----------

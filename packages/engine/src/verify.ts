@@ -5,8 +5,11 @@ import { canonicalJson } from './hash.ts';
 import type { GameConfig } from './config.ts';
 import type { Action, CreditKind } from './types.ts';
 
+// Version 2: rooms with their own fee and size, v2 item rules.
+export const BUNDLE_VERSION = 2;
+
 export interface RevealBundle {
-  version: 1;
+  version: 2;
   roundId: string;
   chainId: string;
   config: GameConfig;
@@ -53,6 +56,9 @@ export interface ChainRecord {
   pool?: string;
   payouts?: string[];
   bundleHash?: string;
+  // The room as created on-chain.
+  minPlayers?: number;
+  maxPlayers?: number;
 }
 
 export interface VerifyReport {
@@ -77,6 +83,24 @@ export function verifyBundle(b: RevealBundle, chain?: ChainRecord): VerifyReport
   if (chain?.secretCommit && !feltEq(chain.secretCommit, secretCommitment(b.roundSecret))) err('the round secret does not match the commitment posted before the setup block');
   if (chain?.playersHash && !feltEq(chain.playersHash, playersHash(b.players))) err('the player list differs from the one posted on-chain');
   if (chain?.pool !== undefined && BigInt(chain.pool) !== BigInt(b.pool)) err('the pool differs from the on-chain pool');
+  if (b.version !== BUNDLE_VERSION) err(`bundle version ${b.version} is not ${BUNDLE_VERSION}: it was made under other rules`);
+  if (chain?.minPlayers !== undefined && b.config.minPlayers !== chain.minPlayers) err('the room minimum differs from the on-chain room');
+  if (chain?.maxPlayers !== undefined && b.config.maxPlayers !== chain.maxPlayers) err('the room maximum differs from the on-chain room');
+  if (b.players.length < b.config.minPlayers || b.players.length > b.config.maxPlayers) err('the player count is outside the room size');
+
+  // Credits can never exceed the shop caps, even when no chain record is given.
+  const creditTotals = new Map<string, number>();
+  const caps: Partial<Record<CreditKind, number>> = { pass: b.config.maxPassPurchases, lantern: b.config.maxLanterns, charm: b.config.maxCharms, mirror: b.config.maxMirrors, antidote: 1 };
+  for (const ep of b.epochs) {
+    for (const a of ep.actions) {
+      if (a.t !== 'credit') continue;
+      const k = a.kind === 'antidote' ? 'antidote' : `${a.p}|${a.kind}`;
+      const n = (creditTotals.get(k) ?? 0) + a.qty;
+      creditTotals.set(k, n);
+      const cap = caps[a.kind];
+      if (cap !== undefined && n > cap) err(`epoch ${ep.epoch}: ${a.kind} credits exceed the cap of ${cap}`);
+    }
+  }
 
   // Every on-chain purchase must be credited in the epoch it landed in, and no credit may be invented.
   const bought = new Map<number, string[]>();

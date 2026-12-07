@@ -1,9 +1,13 @@
 import { useEffect } from 'react';
-import { fmtEvery, fmtSeconds } from './api.ts';
+import { fmtEvery, fmtSeconds, weiToStrk } from './api.ts';
 import type { Info } from './api.ts';
 
 export function HowTo({ info, onClose }: { info: Info; onClose: () => void }) {
   const c = info.config;
+  const r = info.rooms;
+  const pct = (bps: number) => `${+(bps / 100).toFixed(2)}%`;
+  const passSteps = Array.from({ length: Math.min(c.maxPassPurchases, 5) }, (_, i) => pct(c.passBps + c.passStepBps * i)).join(', ');
+  const plural = (n: number, w: string) => `${n} ${w}${n === 1 ? '' : 's'}`;
   useEffect(() => {
     const on = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
     window.addEventListener('keydown', on);
@@ -15,15 +19,32 @@ export function HowTo({ info, onClose }: { info: Info; onClose: () => void }) {
         <button className="modal-x" onClick={onClose} aria-label="Close">×</button>
         <h2>How to play</h2>
         <ol className="steps">
-          <li><b>Join.</b> Pay {c.entryFee} STRK to take a seat. {c.minPlayers} to {c.maxPlayers} players per round. The entry fees form the pot.</li>
+          <li>
+            <b>Rooms.</b> Every room sets its own entry fee and size
+            {r ? `: ${weiToStrk(r.minEntryFee)} to ${weiToStrk(r.maxEntryFee)} STRK a seat, ${r.minPlayersFloor} to ${r.maxPlayersCap} players` : ''}. The entry fees form the pot.
+            Anyone can create a room: the creator takes its first seat and pays its fee{r ? `. A player can open a room while fewer than ${r.maxLiveRounds} rooms are in play` : ''}, and each wallet may have one live room of its own at a time.
+            A room starts once its minimum has joined and its start time has passed. If it never fills, it can be cancelled {fmtSeconds(info.timing.cancelGrace)} after its start time and every fee comes back.
+          </li>
           <li><b>Curses are hidden.</b> About one villager in {c.curseDivisor} holds a curse. Nobody is told, including the holder.</li>
           <li><b>Read the list.</b> Every {fmtEvery(info.epochMs)} an At Risk list is posted. It always includes every holder, plus random innocents. A name that keeps appearing epoch after epoch is probably cursed.</li>
-          <li><b>Pass blind.</b> You get {c.freePasses} passes. Each epoch you are dealt 3 cards (other villagers). Passing to a card moves your curse to them, if you have one. If you do not, the pass is just spent. You can buy up to {c.maxPassPurchases} more; each costs twice the last.</li>
-          <li><b>Fuses.</b> Each curse has a secret fuse. Every pass shortens it. When it runs out, whoever holds it is taken. A new curse then appears somewhere in the village.</li>
-          <li><b>Lanterns and accusations.</b> A lantern privately tells you whether one villager (or you) holds a curse. Accusing stakes a pass: if right, you take one of theirs; if wrong, you pay one.</li>
-          <li><b>Items.</b> Charm keeps every curse off you for an epoch, Mirror bounces one pass back, Smoke adds decoys to the list. Each item doubles in price every time you buy one. One Antidote per round is sold by sealed auction: drinking it sends a curse you hold to a random villager.</li>
+          <li><b>Pass blind.</b> You get {c.freePasses} passes. Each epoch you are dealt 3 cards (other villagers). Passing to a card moves your curse to them, if you have one. If you do not, the pass is just spent. You can buy up to {c.maxPassPurchases} more. Prices are shares of the room's entry fee: the first extra pass costs {pct(c.passBps)} and each one after costs {pct(c.passStepBps)} more ({passSteps}).</li>
+          <li>
+            <b>Fuses and splits.</b> Each curse has a secret fuse. Every pass shortens it. When it runs out, whoever holds it is taken, and a new curse appears somewhere in the village.
+            A curse that nobody moves for {plural(c.splitAfterEpochs, 'epoch')} splits: a twin lands on a random villager. Splits never push the count above one curse for every {c.curseCapDivisor} survivors, rounded up.
+            {c.incubationEpochs > 0 && ` After a move, a curse cannot move again for ${plural(c.incubationEpochs, 'epoch')}.`}
+          </li>
+          <li>
+            <b>Lanterns and accusations.</b> A lantern privately tells you whether one villager (or you) holds a curse. Lanterns cost a flat {pct(c.lanternBps)} of the entry fee, up to {c.maxLanterns} per round.
+            Accusing stakes a pass: if right, you take one of theirs; if wrong, you lose it. It is burned, nobody gets it, and the target is never told.
+          </li>
+          <li>
+            <b>Items.</b> A <b>Charm</b> is a ward for {plural(c.charmEpochs, 'epoch')} against curses that arrive by chance: new curses, splits, Whirlwind and Antidote redirects. It does not stop a pass. If every clean villager is warded, the round's last curse (when no other is left) or a curse sent off by the Antidote may still land on a charmed player.
+            A <b>Mirror</b> lasts {plural(c.mirrorEpochs, 'epoch')}: the next curse passed to you bounces back to the sender, and you learn who sent it.
+            You can buy up to {c.maxCharms} Charms and {c.maxMirrors} Mirrors per round, and the second costs double the first (a Charm {pct(c.charmBps)} then {pct(c.charmBps * 2)} of the entry fee, a Mirror {pct(c.mirrorBps)} then {pct(c.mirrorBps * 2)}).
+            One <b>Antidote</b> per round is sold by sealed auction. Drinking it sends a curse you hold to a random villager, tells you whether you held one, and shields you from everything for the rest of that epoch and the whole next one, passes included. Nothing ever breaks that shield.
+          </li>
           <li><b>Ghosts keep playing.</b> When you are taken you become a ghost: haunt the living (add their name to the list) and predict holders for a share of the Ghost pot.</li>
-          <li><b>Darkness.</b> When {c.darknessAt} or fewer remain, the list disappears, everyone gets a pass and fuses burn faster. Standing orders then pass every epoch.</li>
+          <li><b>Darkness.</b> When {c.darknessAt} or fewer remain (in a small room, half its minimum, at least 2), the list disappears, everyone gets a pass and fuses burn faster. At least {plural(c.darknessCurses, 'curse')} stay in play while enough villagers survive. Standing orders then pass every epoch.</li>
           <li><b>Payouts.</b> Winner {c.payoutBps.first / 100}%, second {c.payoutBps.second / 100}%, third {c.payoutBps.third / 100}%, places 4 to 10 share {c.payoutBps.places4to10 / 100}%, hunters {c.payoutBps.hunters / 100}%, ghosts {c.payoutBps.ghosts / 100}%, treasury {c.payoutBps.treasury / 100}%.</li>
         </ol>
         <h3>Why you can trust the draw</h3>

@@ -2,9 +2,16 @@
 // on Sepolia. Writes GAME_ADDRESS, FATE_ADDRESS, TOKEN_ADDRESS and START_BLOCK
 // into .env. Build the contract first: `cd contracts && scarb build`.
 //
-// Profile: PROFILE=quick (default on Sepolia) uses small prices, few players
-// and short windows so a whole round can be tested in an afternoon.
-// PROFILE=full uses the production numbers from the design.
+// Anyone may create a room within the bounds set here (entry fee, min and max
+// players, live rooms, lobby lead). Shop prices are basis points of each
+// room's own entry fee, so they scale with the room.
+//
+// Profile: PROFILE=quick (default on Sepolia) uses small fees, small rooms
+// and short Antidote windows (60 s / 180 s / 270 s after open) so a 4-player
+// demo round takes about 6 minutes. PROFILE=full uses the production numbers.
+// The server reads the same PROFILE for its engine fuses.
+//
+// On mainnet run the server with HOUSE_FILL=0: the server refuses house players there anyway.
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -18,7 +25,7 @@ for (const line of fs.readFileSync(envFile, 'utf8').split(/\r?\n/)) {
   const m = line.match(/^\s*([A-Z0-9_]+)\s*=\s*(.*)\s*$/);
   if (m) env[m[1]] = m[2];
 }
-const get = (k: string, d?: string) => process.env[k] ?? env[k] ?? d;
+const get = (k: string, d?: string) => process.env[k] || env[k] || d; // an empty value counts as unset
 
 const STRK = '0x04718f5a0fc34cc1af16a1cdee98ffb20c31f5cd61d6ab07201858f4287c938d';
 const WEI = 10n ** 18n;
@@ -84,36 +91,46 @@ console.log(`class ${decl.class_hash}`);
 const quick = get('PROFILE', chain === 'SN_SEPOLIA' ? 'quick' : 'full') === 'quick';
 const fate = get('FATE_ADDRESS', address)!;
 const H = 3600;
+// Prices in basis points of the room's entry fee: passes 0.2, 0.3, 0.4, 0.5,
+// 0.6 x fee; Lantern flat 0.3 x fee; Charm 0.3 and Mirror 0.4 x fee, the
+// second of each kind costs double. Caps per player: 5 passes, 3 Lanterns, 2 Charms, 2 Mirrors.
+const shop = { passBps: 2000, passStepBps: 1000, lanternBps: 3000, charmBps: 3000, mirrorBps: 4000, maxPasses: 5, maxLanterns: 3, maxCharms: 2, maxMirrors: 2 };
 const cfg = quick
-  ? { entry: 1, pass: 0.2, lantern: 0.5, charm: 0.3, mirror: 0.4, smoke: 0.2, min: Number(get('MIN_PLAYERS', '4')), max: Number(get('MAX_PLAYERS', '40')), challenge: 600, cancelGrace: 6 * H, stall: 2 * H, bidFrom: 10 * 60, bidTo: 20 * 60, revealTo: 25 * 60 }
-  : { entry: 10, pass: 2, lantern: 5, charm: 3, mirror: 4, smoke: 2, min: 50, max: 200, challenge: 24 * H, cancelGrace: 24 * H, stall: 6 * H, bidFrom: 12 * H, bidTo: 17 * H, revealTo: 19 * H };
+  ? { minFee: 1, maxFee: 100, floor: Number(get('MIN_PLAYERS', '4')), cap: Number(get('MAX_PLAYERS', '40')), live: 8, lead: 6 * H, challenge: 600, cancelGrace: 6 * H, stall: 2 * H, bidFrom: 60, bidTo: 180, revealTo: 270 }
+  : { minFee: 10, maxFee: 1000, floor: 50, cap: 200, live: 20, lead: 48 * H, challenge: 24 * H, cancelGrace: 24 * H, stall: 6 * H, bidFrom: 12 * H, bidTo: 17 * H, revealTo: 19 * H };
 const u = (x: number) => {
   const v = uint256.bnToUint256(strk(x));
   return [v.low, v.high];
 };
+// The constructor takes Config as one struct; these felts follow its field order exactly.
 const calldata = [
   address, // owner
   fate,
-  STRK,
-  get('TREASURY_ADDRESS', address)!,
-  ...u(cfg.entry),
-  ...u(cfg.pass),
-  ...u(cfg.lantern),
-  ...u(cfg.charm),
-  ...u(cfg.mirror),
-  ...u(cfg.smoke),
-  5, // max_pass_purchases
-  3, // max_lanterns
-  cfg.min,
-  cfg.max,
+  STRK, // token
+  get('TREASURY_ADDRESS', address)!, // treasury: only the first one, the owner can change it with set_treasury
+  ...u(cfg.minFee), // min_entry_fee (u256)
+  ...u(cfg.maxFee), // max_entry_fee (u256)
+  cfg.floor, // min_players_floor
+  cfg.cap, // max_players_cap
+  cfg.live, // max_live_rounds
+  cfg.lead, // max_lobby_lead (seconds)
+  shop.passBps, // pass_bps
+  shop.passStepBps, // pass_step_bps
+  shop.lanternBps, // lantern_bps
+  shop.charmBps, // charm_bps
+  shop.mirrorBps, // mirror_bps
+  shop.maxPasses, // max_pass_purchases
+  shop.maxLanterns, // max_lanterns
+  shop.maxCharms, // max_charms
+  shop.maxMirrors, // max_mirrors
   1000, // treasury_bps, must equal the engine's treasury share
-  cfg.challenge,
-  cfg.cancelGrace,
-  cfg.stall,
+  cfg.challenge, // challenge_seconds
+  cfg.cancelGrace, // cancel_grace
+  cfg.stall, // stall_timeout
   cfg.bidFrom, // antidote_commit_start (seconds after the round opens)
   cfg.bidTo, // antidote_commit_end
   cfg.revealTo, // antidote_reveal_end
-  Number(get('RANDOMNESS_DELAY', '11')),
+  Number(get('RANDOMNESS_DELAY', '11')), // randomness_delay, at least 11
 ].map((x) => num.toHex(x));
 
 const dep = await account.deployContract({ classHash: decl.class_hash, constructorCalldata: calldata });
@@ -127,9 +144,13 @@ saveEnv({
   FATE_ADDRESS: fate,
   TOKEN_ADDRESS: STRK,
   START_BLOCK: String(block - 5),
+  // The server's engine fuses follow the same profile.
+  PROFILE: quick ? 'quick' : 'full',
   ...(fate === address ? { FATE_PRIVATE_KEY: priv } : {}),
   // Fate's own secrets: the round secret root and the key that signs receipts.
   ...(get('MASTER_SECRET') ? {} : { MASTER_SECRET: '0x' + randomBytes(31).toString('hex') }),
   ...(get('FATE_RECEIPT_KEY') ? {} : { FATE_RECEIPT_KEY: stark.randomAddress() }),
 });
-console.log('.env updated. Start the server with: npm run server');
+console.log(`profile ${quick ? 'quick' : 'full'}: fee ${cfg.minFee} to ${cfg.maxFee} STRK, ${cfg.floor} to ${cfg.cap} players, ${cfg.live} live rooms`);
+if (chain === 'SN_MAIN') console.log('mainnet: set HOUSE_FILL=0 for the server (house players are refused on mainnet).');
+console.log('.env updated. Check the config with: node scripts/chain-status.ts, then start the server with: npm run server');

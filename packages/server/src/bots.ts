@@ -1,4 +1,4 @@
-import { Rng, aliveIndices } from '@curse/engine';
+import { Rng, aliveIndices, DEFAULT_CONFIG } from '@curse/engine';
 import type { Action, RoundState } from '@curse/engine';
 import { stark, ec, num } from 'starknet';
 import type { RoundRunner } from './runner.ts';
@@ -7,8 +7,10 @@ import type { RoundRunner } from './runner.ts';
 // players join on-chain elsewhere and never buy (every purchase would be a transaction).
 export interface BotHost {
   join?(roundId: string, addr: string): void;
-  buy?(roundId: string, addr: string, kind: 'pass' | 'lantern' | 'charm', qty: number): void;
+  buy?(roundId: string, addr: string, kind: BuyKind, qty: number): void;
 }
+
+type BuyKind = 'pass' | 'lantern' | 'charm' | 'mirror';
 
 type Strategy = 'passive' | 'streak' | 'smartBuyer' | 'hunter' | 'panicky';
 const MIX: Strategy[] = ['streak', 'streak', 'passive', 'smartBuyer', 'hunter', 'panicky'];
@@ -51,7 +53,7 @@ export class BotManager {
     }
   }
 
-  private buy(roundId: string, addr: string, kind: 'pass' | 'lantern' | 'charm'): void {
+  private buy(roundId: string, addr: string, kind: BuyKind): void {
     try {
       this.host.buy?.(roundId, addr, kind, 1);
     } catch {
@@ -66,7 +68,11 @@ export class BotManager {
   act(runner: RoundRunner): void {
     const s = runner.state;
     if (!s || runner.phase !== 'open') return;
+    const cfg = runner.config ?? DEFAULT_CONFIG;
     const rng = Rng.from('bots', runner.roundId, s.epoch, Date.now());
+    // Somebody just exploded: a new curse spawns at random, which a Charm wards off.
+    const lastLog = runner.lastLog;
+    const justEliminated = !!lastLog && lastLog.eliminated.length > 0;
     const alive = aliveIndices(s);
     const suspects = alive.filter((i) => s.players[i].riskStreak >= 3).sort((a, b) => s.players[b].riskStreak - s.players[a].riskStreak);
     const list = new Set(s.riskList ?? []);
@@ -97,7 +103,7 @@ export class BotManager {
         case 'hunter': wantPass = (listed && p.riskStreak >= 2) || (dark && rng.int(4) === 0); break;
       }
       if (bot.strategy === 'hunter') {
-        if (p.lanterns === 0 && p.lanternsBought < 3 && suspects.length && rng.int(5) === 0) {
+        if (p.lanterns === 0 && p.lanternsBought < cfg.maxLanterns && suspects.length && rng.int(5) === 0) {
           this.buy(runner.roundId, p.addr, 'lantern');
         } else if (p.lanterns > 0 && suspects.length) {
           const t = suspects.find((x) => x !== p.index);
@@ -112,15 +118,24 @@ export class BotManager {
         }
       }
       if (wantPass && p.cards.length) {
-        if (p.passes === 0 && bot.strategy === 'smartBuyer') {
+        if (p.passes === 0 && bot.strategy === 'smartBuyer' && p.passesBought < cfg.maxPassPurchases) {
           this.buy(runner.roundId, p.addr, 'pass');
         }
         tryDo({ t: 'pass', p: p.index, target: rng.pick(p.cards) });
       }
-      if (rng.int(40) === 0 && p.items.charm === 0) {
+      // Charm: a ward against curses that arrive by chance, not against passes.
+      // Worth it while unlisted, right after an elimination spawns a new curse.
+      const charmActive = p.charmUntil >= s.epoch;
+      if (p.items.charm === 0 && p.bought.charm < cfg.maxCharms && rng.int(40) === 0) {
         this.buy(runner.roundId, p.addr, 'charm');
-      } else if (p.items.charm > 0 && listed && p.riskStreak <= 1) {
+      } else if (p.items.charm > 0 && !charmActive && !listed && justEliminated) {
         tryDo({ t: 'useItem', p: p.index, item: 'charm' });
+      }
+      // Mirror: a smart buyer arms one when the list keeps naming them.
+      const mirrorArmed = p.mirrorUntil >= s.epoch;
+      if (bot.strategy === 'smartBuyer' && listed && p.riskStreak >= 2 && !mirrorArmed) {
+        if (p.items.mirror > 0) tryDo({ t: 'useItem', p: p.index, item: 'mirror' });
+        else if (p.bought.mirror < cfg.maxMirrors && rng.int(3) === 0) this.buy(runner.roundId, p.addr, 'mirror');
       }
     }
   }

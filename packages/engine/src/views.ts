@@ -47,8 +47,12 @@ export interface PrivateView {
   lanterns: number;
   lanternsBought: number;
   items: Record<ItemKind, number>;
+  charmsBought: number;
+  mirrorsBought: number;
   charmActive: boolean;
+  charmUntil: number | null; // last epoch of the Charm ward
   mirrorArmedUntil: number | null;
+  shieldActive: boolean; // an Antidote was drunk this epoch
   cards: number[];
   absenceN: number | null;
   hunterPoints: number;
@@ -66,8 +70,12 @@ export function privateView(s: RoundState, index: number): PrivateView {
     lanterns: p.lanterns,
     lanternsBought: p.lanternsBought,
     items: { ...p.items },
+    charmsBought: p.bought.charm,
+    mirrorsBought: p.bought.mirror,
     charmActive: p.charmUntil >= s.epoch,
+    charmUntil: p.charmUntil >= s.epoch ? p.charmUntil : null,
     mirrorArmedUntil: p.mirrorUntil >= s.epoch ? p.mirrorUntil : null,
+    shieldActive: p.shieldUntil >= s.epoch,
     cards: p.cards,
     absenceN: p.absenceN,
     hunterPoints: p.hunterPoints,

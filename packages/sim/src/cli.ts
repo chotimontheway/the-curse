@@ -2,18 +2,27 @@
 // engine and reports duration, win rates and money flows per strategy.
 //
 //   node packages/sim/src/cli.ts --rounds 300 --players 100
-//   node packages/sim/src/cli.ts --rounds 200 --players 200 --set fuseMinStart=3000 --set curseDivisor=8
+//   node packages/sim/src/cli.ts --rounds 200 --players 8 --profile quick --epoch 30
+//   node packages/sim/src/cli.ts --rounds 200 --players 200 --set fuseMinStart=4800 --set curseDivisor=8
+//
+// --profile quick|full applies the deployment profile (fuses in epochs) for
+// --epoch seconds per epoch (default: the engine's epochSeconds). --set values
+// apply last; fuse values are seconds, so rescale them with the epoch length.
+// --sleep 1|0 turns the 8 hours a day asleep model on or off (default: on
+// for epochs of 5 minutes or more, off for short demo epochs).
 import {
   Rng,
   createRound,
   nextState,
   withConfig,
+  engineProfile,
+  DEFAULT_CONFIG,
   computePayouts,
   passPrice,
   lanternPrice,
   aliveIndices,
 } from '@curse/engine';
-import type { Action, GameConfig, RoundState, PrivateNote } from '@curse/engine';
+import type { Action, GameConfig, RoundState, PrivateNote, ProfileName } from '@curse/engine';
 
 type Strategy = 'passive' | 'panicky' | 'streak' | 'buyer' | 'smartBuyer' | 'hunter';
 const STRATEGIES: Strategy[] = ['passive', 'panicky', 'streak', 'buyer', 'smartBuyer', 'hunter'];
@@ -41,9 +50,13 @@ function sets(): Partial<GameConfig> {
 
 const rounds = Number(arg('rounds', '200'));
 const nPlayers = Number(arg('players', '100'));
-const cfg = withConfig(sets());
+const profileArg = arg('profile', '');
+const epochArg = Number(arg('epoch', String(DEFAULT_CONFIG.epochSeconds)));
+const cfg = withConfig({ ...(profileArg ? engineProfile(profileArg as ProfileName, epochArg) : { epochSeconds: epochArg }), ...sets() });
 const SIM_SECRET = '0xsimulation-secret';
 const epochsPerDay = Math.round(86400 / cfg.epochSeconds);
+const epochsPerHour = 3600 / cfg.epochSeconds;
+const sleepModel = arg('sleep', cfg.epochSeconds >= 300 ? '1' : '0') !== '0';
 
 interface Stats {
   durations: number[];
@@ -64,6 +77,7 @@ const zero = () => Object.fromEntries(STRATEGIES.map((k) => [k, 0])) as Record<S
 const stats: Stats = { durations: [], wins: zero(), count: zero(), spent: zero(), won: zero(), top10: zero(), listHits: 0, listSize: 0, explosionsAsleep: 0, explosions: 0, deathsNoPass: 0, holderPasses: 0, allPasses: 0 };
 
 const asleep = (bot: Bot, e: number) => {
+  if (!sleepModel) return false;
   const t = (e - bot.sleepStart + epochsPerDay * 10) % epochsPerDay;
   return t < Math.round(epochsPerDay / 3);
 };
@@ -95,7 +109,7 @@ function decide(s: RoundState, bots: Bot[], e: number, rng: Rng): Action[] {
       case 'hunter': wantPass = (listed && p.riskStreak >= 2) || (dark && rng.int(4) === 0); break;
     }
     if (bot.strategy === 'hunter' && p.lanterns === 0 && p.lanternsBought < cfg.maxLanterns && suspects.length && rng.int(6) === 0) {
-      const price = lanternPrice(cfg, p.lanternsBought, p.passesBought);
+      const price = lanternPrice(cfg);
       bot.spent += price;
       actions.push({ t: 'credit', p: p.index, kind: 'lantern', qty: 1, ref: `sim-l-${e}-${p.index}` });
       const target = suspects.find((x) => x !== p.index);
@@ -176,10 +190,14 @@ for (let r = 0; r < rounds; r++) {
 
 const d = [...stats.durations].sort((a, b) => a - b);
 const q = (x: number) => d[Math.min(d.length - 1, Math.floor(x * d.length))].toFixed(1);
-console.log(`rounds=${rounds} players=${nPlayers}`);
+console.log(`rounds=${rounds} players=${nPlayers} epoch=${cfg.epochSeconds}s profile=${profileArg || 'none'} sleep=${sleepModel ? 'on' : 'off'} entryFee=${cfg.entryFee}`);
 console.log(`duration hours: p10=${q(0.1)} median=${q(0.5)} p90=${q(0.9)} max=${d[d.length - 1].toFixed(1)}`);
-console.log(`At Risk list: avg size ${(stats.listSize / Math.max(1, stats.durations.reduce((a, b) => a + b, 0) * 6)).toFixed(1)}, holders per listed name ${(stats.listHits / Math.max(1, stats.listSize)).toFixed(3)}`);
-console.log(`eliminated while asleep: ${((100 * stats.explosionsAsleep) / Math.max(1, stats.explosions)).toFixed(1)}% (asleep 1/3 of the day)`);
+if (cfg.epochSeconds < 300) {
+  const m = (x: number) => (d[Math.min(d.length - 1, Math.floor(x * d.length))] * 60).toFixed(1);
+  console.log(`duration minutes: p10=${m(0.1)} median=${m(0.5)} p90=${m(0.9)} max=${(d[d.length - 1] * 60).toFixed(1)}`);
+}
+console.log(`At Risk list: avg size ${(stats.listSize / Math.max(1, stats.durations.reduce((a, b) => a + b, 0) * epochsPerHour)).toFixed(1)}, holders per listed name ${(stats.listHits / Math.max(1, stats.listSize)).toFixed(3)}`);
+if (sleepModel) console.log(`eliminated while asleep: ${((100 * stats.explosionsAsleep) / Math.max(1, stats.explosions)).toFixed(1)}% (asleep 1/3 of the day)`);
 console.log(`victims with 0 passes left: ${((100 * stats.deathsNoPass) / Math.max(1, stats.explosions)).toFixed(1)}%, manual passes made by a real holder: ${((100 * stats.holderPasses) / Math.max(1, stats.allPasses)).toFixed(1)}%`);
 console.log('strategy   win%   top10%   avg spent   avg payout   net');
 for (const k of STRATEGIES) {
