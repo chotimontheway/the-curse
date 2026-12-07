@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1c1222"/>
+      <stop offset="1" stop-color="#08060a"/>
+    </linearGradient>
+    <linearGradient id="flame" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffb089"/>
+      <stop offset=".45" stop-color="#ef4a4f"/>
+      <stop offset="1" stop-color="#7d121c"/>
+    </linearGradient>
+    <radialGradient id="spark" cx=".5" cy=".5" r=".5">
+      <stop offset="0" stop-color="#fff6d0"/>
+      <stop offset=".45" stop-color="#ffc35a"/>
+      <stop offset="1" stop-color="#ff7a3c" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="64" height="64" rx="15" fill="url(#bg)"/>
+  <!-- the fuse: a ring burning down, the spark marks where it has reached -->
+  <circle cx="32" cy="32" r="25" fill="none" stroke="#f0b44c" stroke-opacity=".22" stroke-width="2"/>
+  <circle cx="32" cy="32" r="25" fill="none" stroke="#f0b44c" stroke-width="2.4" stroke-linecap="round" stroke-dasharray="110 200" transform="rotate(-40 32 32)"/>
+  <circle cx="51.15" cy="15.93" r="5.5" fill="url(#spark)"/>
+  <circle cx="51.15" cy="15.93" r="1.6" fill="#fffbe6"/>
+  <!-- the curse: a flame with an eye that sees you -->
+  <path d="M32 9.5c2.6 6.6 12.6 11.4 12.6 23.4A12.6 12.6 0 0 1 19.4 32.9c0-5.9 3-9.8 6-12.6c-.1 4.1 1.6 6.4 3.6 7.4C28 21.3 29.3 14.6 32 9.5z" fill="url(#flame)"/>
+  <path d="M22.6 35.2Q32 26.6 41.4 35.2Q32 43.8 22.6 35.2z" fill="#0b0609"/>
+  <ellipse cx="32" cy="35.2" rx="2.1" ry="4.4" fill="#f0b44c"/>
+</svg>

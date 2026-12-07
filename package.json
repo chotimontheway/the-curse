@@ -1,0 +1,17 @@
+{
+  "name": "the-curse",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "test": "node --test \"packages/*/test/*.test.ts\"",
+    "sim": "node packages/sim/src/cli.ts",
+    "server": "node packages/server/src/main.ts",
+    "web": "npm run dev -w @curse/web",
+    "build": "npm run build -w @curse/web",
+    "contracts:test": "cd contracts && scarb cairo-test"
+  }
+}

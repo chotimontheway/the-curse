@@ -1,0 +1,14 @@
+{
+  "name": "@curse/server",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node src/main.ts"
+  },
+  "dependencies": {
+    "@curse/engine": "*",
+    "starknet": "^10.8.0",
+    "@curse/protocol": "*"
+  }
+}

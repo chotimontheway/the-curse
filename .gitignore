@@ -1,0 +1,9 @@
+node_modules/
+.env
+*.env
+!.env.example
+dist/
+target/
+data/
+*.log
+BUILD_PROMPT.md
