@@ -15,6 +15,11 @@ const SEL_PURCHASED = hash.getSelectorFromName('Purchased');
 const SEL_ANTIDOTE_WON = hash.getSelectorFromName('AntidoteWon');
 const SEL_ROUND_CREATED = hash.getSelectorFromName('RoundCreated');
 const SETUP_TAG = shortString.encodeShortString('setup');
+// set_room_bounds may change these Config fields at any time; nothing else in
+// the config changes after deploy that the server relies on.
+const BOUND_KEYS = ['minEntryFee', 'maxEntryFee', 'minPlayersFloor', 'maxPlayersCap', 'maxLiveRounds', 'maxLobbyLead', 'challengeSeconds'] as const;
+// get_config is read again at most this often.
+const CONFIG_MIN_AGE_MS = 15_000;
 
 // Field order of the Cairo Config struct. get_config returns it flat: every
 // later field shifts if this order is wrong.
@@ -61,6 +66,7 @@ interface RawRound {
   nightMarket: boolean;
   lastProgress: number;
   finalizeAfter: number;
+  treasuryClaimed: boolean;
   antidoteWinner: string;
   antidoteSettled: boolean;
   purchaseCount: number;
@@ -130,6 +136,8 @@ export class StarknetChain implements ChainAdapter {
   private game: string;
   private o: StarknetChainOptions;
   private cfg: ContractConfig | null = null;
+  private cfgAt = 0;
+  private cfgPending: Promise<void> | null = null;
   private players = new Map<string, string[]>();
   private roundCache = new Map<string, { at: number; raw: RawRound }>();
   private liveCache = { at: 0, n: 0 };
@@ -148,6 +156,7 @@ export class StarknetChain implements ChainAdapter {
   async init(): Promise<ContractConfig> {
     this.chainId = shortString.decodeShortString(await this.provider.getChainId());
     this.cfg = await this.readConfig();
+    this.cfgAt = Date.now();
     if (normalizeAddress(this.cfg.fate) !== normalizeAddress(this.o.fateAddress)) {
       throw new Error(`FATE_ADDRESS ${this.o.fateAddress} is not the contract's fate (${this.cfg.fate})`);
     }
@@ -185,7 +194,8 @@ export class StarknetChain implements ChainAdapter {
       const { transaction_hash } = await this.account.execute(call);
       const receipt = (await this.provider.waitForTransaction(transaction_hash, { retryInterval: 2000 })) as unknown as TxReceipt;
       if (receipt.execution_status && receipt.execution_status !== 'SUCCEEDED') {
-        throw new Error(`${entrypoint} reverted: ${receipt.revert_reason ?? 'unknown reason'} (${transaction_hash})`);
+        // reverted: the transaction landed and changed nothing (callers may retry at once).
+        throw Object.assign(new Error(`${entrypoint} reverted: ${receipt.revert_reason ?? 'unknown reason'} (${transaction_hash})`), { reverted: true });
       }
       this.o.log?.(`${entrypoint} ok ${transaction_hash}`);
       return { ...receipt, transaction_hash };
@@ -247,7 +257,7 @@ export class StarknetChain implements ChainAdapter {
     r.felt(); // result_hash
     const finalizeAfter = r.n();
     r.u256(); // payout_total
-    r.felt(); // treasury_claimed
+    const treasuryClaimed = r.bool();
     r.u256(); // antidote_high
     const antidoteWinner = normalizeAddress(r.hex());
     const antidoteSettled = r.bool();
@@ -260,7 +270,7 @@ export class StarknetChain implements ChainAdapter {
     const minPlayers = r.n();
     const maxPlayers = r.n();
     const creator = normalizeAddress(r.hex());
-    const raw = { status, startTime, playerCount, pool, setupBlock, seed, openTime, openEpoch, committed, nightMarket, lastProgress, finalizeAfter, antidoteWinner, antidoteSettled, purchaseCount, gameOver, antidoteVoid, entryFee, minPlayers, maxPlayers, creator };
+    const raw = { status, startTime, playerCount, pool, setupBlock, seed, openTime, openEpoch, committed, nightMarket, lastProgress, finalizeAfter, treasuryClaimed, antidoteWinner, antidoteSettled, purchaseCount, gameOver, antidoteVoid, entryFee, minPlayers, maxPlayers, creator };
     this.roundCache.set(id, { at: Date.now(), raw });
     return raw;
   }
@@ -354,6 +364,7 @@ export class StarknetChain implements ChainAdapter {
       purchaseCount: raw.purchaseCount,
       lastProgress: raw.lastProgress,
       finalizeAfter: raw.finalizeAfter,
+      treasuryClaimed: raw.treasuryClaimed,
       antidoteSettled: raw.antidoteSettled,
       antidoteVoid: raw.antidoteVoid,
       antidoteWinner: BigInt(raw.antidoteWinner) === 0n ? null : raw.antidoteWinner,
@@ -375,8 +386,38 @@ export class StarknetChain implements ChainAdapter {
     return n;
   }
 
+  // Re-reads get_config when the last read is older than maxAgeMs (never more
+  // often than CONFIG_MIN_AGE_MS) and takes over the fields set_room_bounds
+  // may change. Everything else stays as checked at init. A failed read
+  // keeps the last bounds.
+  private async freshBounds(maxAgeMs: number): Promise<ContractConfig> {
+    if (Date.now() - this.cfgAt < Math.max(maxAgeMs, CONFIG_MIN_AGE_MS)) return this.config;
+    this.cfgPending ??= this.readConfig()
+      .then((c) => {
+        const old = this.config;
+        const changed = BOUND_KEYS.filter((k) => old[k] !== c[k]);
+        if (changed.length) this.o.log?.(`room bounds changed on-chain: ${changed.map((k) => `${k} ${old[k]} -> ${c[k]}`).join(', ')}`);
+        const next: ContractConfig = { ...old };
+        for (const k of BOUND_KEYS) (next as unknown as Record<string, unknown>)[k] = c[k];
+        this.cfg = next;
+      })
+      .catch((e) => this.o.log?.(`get_config failed, keeping the last bounds: ${(e as Error).message.slice(0, 200)}`))
+      .finally(() => {
+        this.cfgAt = Date.now();
+        this.cfgPending = null;
+      });
+    await this.cfgPending;
+    return this.config;
+  }
+
+  // Fate's balance of the game token (STRK, which also pays Fate's gas), in wei.
+  async fateBalance(): Promise<bigint> {
+    const out = (await this.provider.callContract({ contractAddress: this.config.token, entrypoint: 'balanceOf', calldata: [num.toHex(this.o.fateAddress)] })) as string[];
+    return BigInt(out[0]) + (BigInt(out[1] ?? 0) << 128n);
+  }
+
   async rooms(maxAgeMs = 5000): Promise<RoomBounds> {
-    const c = this.config;
+    const [c, liveRounds] = await Promise.all([this.freshBounds(maxAgeMs), this.liveRounds(maxAgeMs)]);
     return {
       minEntryFee: c.minEntryFee,
       maxEntryFee: c.maxEntryFee,
@@ -384,7 +425,7 @@ export class StarknetChain implements ChainAdapter {
       maxPlayersCap: c.maxPlayersCap,
       maxLiveRounds: c.maxLiveRounds,
       maxLobbyLead: c.maxLobbyLead,
-      liveRounds: await this.liveRounds(maxAgeMs),
+      liveRounds,
     };
   }
 
@@ -471,6 +512,19 @@ export class StarknetChain implements ChainAdapter {
     if (raw.status === 6) return;
     await this.send('cancel_round', [id]);
     this.roundCache.delete(id);
+  }
+
+  async claimTreasury(id: string): Promise<void> {
+    await this.send('claim_treasury', [id]);
+    this.roundCache.delete(id);
+  }
+
+  async forfeits(): Promise<bigint> {
+    return (await this.view('forfeits')).u256();
+  }
+
+  async claimForfeits(): Promise<void> {
+    await this.send('claim_forfeits', []);
   }
 
   async purchasesSince(id: string, seen: Set<string>): Promise<Purchase[]> {

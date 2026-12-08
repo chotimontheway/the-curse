@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { api, streamRound, waitForRound, isHouseCreator, friendlyCreateError } from './api.ts';
+import { api, streamRound, waitForRound, isHouseCreator, friendlyCreateError, explorerUrl } from './api.ts';
 import type { Info, PrivateSnapshot, PublicSnapshot, RoomBounds, RoundListItem } from './api.ts';
 import { devWallet, ensureSession, hasSession, clearSession, readAuth, starknetWallet, resetDevWallet } from './wallet.ts';
 import type { CreateRoomParams, Wallet } from './wallet.ts';
@@ -7,12 +7,27 @@ import { Logo } from './Sigil.tsx';
 import { Lobby } from './Lobby.tsx';
 import { RoundView } from './RoundView.tsx';
 import { HowTo } from './HowTo.tsx';
+import { Admin } from './Admin.tsx';
 import { shortAddr, setHouse } from './names.ts';
 
 export interface Toast {
   id: number;
   text: string;
   tone: 'info' | 'bad' | 'good';
+  sticky?: boolean;
+}
+
+const TOAST_URL = /(https?:\/\/[^\s)]+)/;
+
+// #/admin: the owner page.
+function useAdminRoute(): boolean {
+  const [on, setOn] = useState(() => location.hash.startsWith('#/admin'));
+  useEffect(() => {
+    const f = () => setOn(location.hash.startsWith('#/admin'));
+    window.addEventListener('hashchange', f);
+    return () => window.removeEventListener('hashchange', f);
+  }, []);
+  return on;
 }
 
 function useHashRoute(): [string | null, (id: string | null) => void] {
@@ -29,11 +44,22 @@ function useHashRoute(): [string | null, (id: string | null) => void] {
   return [id, (next) => (location.hash = next ? `#/round/${next}` : '#/')];
 }
 
+const isOwnerWallet = (owner: string, address: string) => {
+  try {
+    return BigInt(owner) === BigInt(address);
+  } catch {
+    return false;
+  }
+};
+
 export function App() {
   const [info, setInfo] = useState<Info | null>(null);
   const [rounds, setRounds] = useState<RoundListItem[]>([]);
   const [rooms, setRooms] = useState<RoomBounds | null>(null);
+  // Fields that change while the page is open, polled with the room list.
+  const [extras, setExtras] = useState<Pick<Info, 'playerRooms' | 'treasuryPending' | 'forfeitsPending'>>({});
   const [roundId, go] = useHashRoute();
+  const adminPage = useAdminRoute();
   const [wallet, setWallet] = useState<Wallet | null>(null);
   const [snap, setSnap] = useState<PublicSnapshot | null>(null);
   const [me, setMe] = useState<PrivateSnapshot | null>(null);
@@ -45,8 +71,10 @@ export function App() {
 
   const toast = useCallback((text: string, tone: Toast['tone'] = 'info') => {
     const id = ++toastId.current;
-    setToasts((t) => [...t.slice(-3), { id, text, tone }]);
-    setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), 5200);
+    // A message with a link (a transaction still pending) stays until the player closes it.
+    const sticky = TOAST_URL.test(text);
+    setToasts((t) => [...t.filter((x) => x.sticky), ...t.filter((x) => !x.sticky).slice(-3), { id, text, tone, sticky }]);
+    if (!sticky) setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), tone === 'bad' ? Math.max(5200, text.length * 60) : 5200);
   }, []);
 
   useEffect(() => {
@@ -55,7 +83,7 @@ export function App() {
       setInfo(i);
       setRooms(i.rooms ?? null);
       if (i.mode === 'local') setWallet(devWallet());
-    }).catch((e) => setError(`Cannot reach the game server: ${e.message}`));
+    }).catch(() => setError('The game server cannot be reached right now.'));
   }, []);
 
   useEffect(() => {
@@ -63,7 +91,10 @@ export function App() {
     // The live-room count changes as rooms are created and finish: keep it fresh with the list.
     const load = () => {
       api.rounds().then(setRounds).catch(() => {});
-      api.info().then((i) => i.rooms && setRooms(i.rooms)).catch(() => {});
+      api.info().then((i) => {
+        if (i.rooms) setRooms(i.rooms);
+        setExtras({ ...(i.playerRooms !== undefined && { playerRooms: i.playerRooms }), treasuryPending: i.treasuryPending, forfeitsPending: i.forfeitsPending });
+      }).catch(() => {});
     };
     load();
     const t = setInterval(load, 4000);
@@ -76,6 +107,8 @@ export function App() {
     if (!roundId) return;
     return streamRound(roundId, setSnap);
   }, [roundId]);
+
+  const view = useMemo(() => (info ? { ...info, ...extras } : null), [info, extras]);
 
   const myIndex = useMemo(() => {
     if (!wallet || !snap) return -1;
@@ -199,8 +232,8 @@ export function App() {
     }
   };
 
-  if (error) return <div className="fatal"><h1>The Curse</h1><p>{error}</p><p className="muted">Start it with <code>npm run server</code> and reload.</p></div>;
-  if (!info) return <div className="boot"><Logo size={84} /><p className="muted">Lighting the candles...</p></div>;
+  if (error) return <div className="fatal"><h1>The Curse</h1><p>{error}</p><p className="muted">Please reload the page in a moment.</p></div>;
+  if (!info || !view) return <div className="boot"><Logo size={84} /><p className="muted">Lighting the candles...</p></div>;
 
   return (
     <div className={`app ${snap?.game?.darkness ? 'darkness' : ''}`}>
@@ -211,6 +244,7 @@ export function App() {
         </a>
         <nav className="top-actions">
           {info.mode === 'local' && <span className="chip warn" title="Randomness comes from a local secret. For testing only.">local test mode</span>}
+          {info.owner && wallet && isOwnerWallet(info.owner, wallet.address) && <a className="ghost-btn" href="#/admin">Owner</a>}
           <button className="ghost-btn" onClick={() => setHowTo(true)}>How to play</button>
           {wallet ? (
             <span className="wallet-chip" title={wallet.address}>
@@ -227,7 +261,24 @@ export function App() {
       </header>
 
       <main>
-        {roundId && snap ? (
+        {adminPage ? (
+          <Admin
+            info={view}
+            rooms={rooms}
+            rounds={rounds}
+            wallet={wallet}
+            onConnect={connect}
+            onOpen={go}
+            onRoundsChanged={() => {
+              api.rounds().then(setRounds).catch(() => {});
+              api.info().then((i) => {
+                if (i.rooms) setRooms(i.rooms);
+                setExtras((x) => ({ ...x, treasuryPending: i.treasuryPending, forfeitsPending: i.forfeitsPending }));
+              }).catch(() => {});
+            }}
+            toast={toast}
+          />
+        ) : roundId && snap ? (
           <RoundView
             info={info}
             snap={snap}
@@ -243,14 +294,23 @@ export function App() {
         ) : roundId ? (
           <div className="boot"><Logo size={84} /><p className="muted">Opening round {roundId}...</p></div>
         ) : (
-          <Lobby info={info} rooms={rooms} rounds={rounds} wallet={wallet} onOpen={go} onJoin={join} onCreate={create} onConnect={connect} onHowTo={() => setHowTo(true)} toast={toast} />
+          <Lobby info={view} rooms={rooms} rounds={rounds} wallet={wallet} onOpen={go} onJoin={join} onCreate={create} onConnect={connect} onHowTo={() => setHowTo(true)} toast={toast} />
         )}
       </main>
 
-      {howTo && <HowTo info={info} onClose={() => setHowTo(false)} />}
+      {info.mode === 'starknet' && info.gameAddress && (
+        <footer className="site-foot small muted">
+          Game contract <a className="mono" href={explorerUrl(info, 'contract', info.gameAddress)} target="_blank" rel="noreferrer">{info.gameAddress}</a>
+        </footer>
+      )}
+
+      {howTo && <HowTo info={view} onClose={() => setHowTo(false)} />}
       <div className="toasts" role="status" aria-live="polite">
         {toasts.map((t) => (
-          <div key={t.id} className={`toast ${t.tone}`}>{t.text}</div>
+          <div key={t.id} className={`toast ${t.tone}`}>
+            {t.text.split(TOAST_URL).map((part, i) => (i % 2 ? <a key={i} href={part} target="_blank" rel="noreferrer">{part}</a> : part))}
+            {t.sticky && <button className="link toast-x" onClick={() => setToasts((all) => all.filter((x) => x.id !== t.id))}>Close</button>}
+          </div>
         ))}
       </div>
     </div>

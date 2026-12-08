@@ -16,6 +16,8 @@ export interface AppContext {
   // Starknet: finds or creates the runner of a round the server has not
   // listed yet (a room just created from the web). Throttled by the caller.
   findRunner?: (id: string) => Promise<RoundRunner | null>;
+  // GET /api/health: liveness and Fate's state. Never secrets.
+  health?: () => unknown;
   dev: {
     join(roundId: string, player: string): number;
     buy(roundId: string, player: string, kind: string, qty: number): unknown;
@@ -95,6 +97,7 @@ export function createServer(ctx: AppContext): http.Server {
       if (parts[0] !== 'api') return serveStatic(ctx, url.pathname, res);
 
       if (req.method === 'GET' && parts[1] === 'info') return json(res, 200, ctx.info);
+      if (req.method === 'GET' && parts[1] === 'health' && parts.length === 2) return json(res, 200, ctx.health ? ctx.health() : { ok: true, chainId: ctx.chain.chainId });
 
       if (req.method === 'GET' && parts[1] === 'rounds' && parts.length === 2) {
         const list = [...ctx.runners.values()].map((r) => {

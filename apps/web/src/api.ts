@@ -22,6 +22,51 @@ export interface Info {
   config: GameConfig;
   // What a creator may choose for a new room, and how many rooms are in play.
   rooms?: RoomBounds;
+  // Newer servers only; every one of these may be missing.
+  testnet?: boolean;
+  playerRooms?: boolean; // false: only the operator opens rooms
+  startWhenFull?: boolean; // a full room starts before its start time
+  // Rounds whose treasury share the server will not claim soon, and Antidote
+  // forfeits waiting the same way: the owner page claims them with its next room.
+  treasuryPending?: string[];
+  forfeitsPending?: boolean;
+}
+
+// GET /api/health: Fate's gas balance and the time of the last epoch.
+export interface Health {
+  ok: boolean;
+  chainId: string;
+  fateLow: boolean;
+  fateWarn: boolean;
+  fateStrk: string | null;
+  lastEpochAt: number | null;
+}
+
+export function chainName(chainId: string): string {
+  return chainId === 'SN_MAIN' ? 'Starknet Mainnet' : chainId === 'SN_SEPOLIA' ? 'Starknet Sepolia' : `Starknet (${chainId})`;
+}
+
+export function isTestnet(info: Info): boolean {
+  return info.testnet ?? info.chainId !== 'SN_MAIN';
+}
+
+// May players open rooms? Older servers do not say: then a room cap of 0 means no.
+export function playerRoomsOpen(info: Info, rooms: RoomBounds | null): boolean {
+  return info.playerRooms ?? (rooms ? rooms.maxLiveRounds > 0 : true);
+}
+
+export function fmtLocalTime(sec: number): string {
+  return new Date(sec * 1000).toLocaleString(undefined, { weekday: 'short', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+}
+
+// The same moment in UTC, the time the contract uses: "Sat, Dec 12, 13:00 UTC".
+export function fmtUtcTime(sec: number): string {
+  return `${new Date(sec * 1000).toLocaleString('en-US', { timeZone: 'UTC', weekday: 'short', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })} UTC`;
+}
+
+export function explorerUrl(info: Info, kind: 'tx' | 'contract', value: string): string {
+  const base = (info.explorer || (info.chainId === 'SN_MAIN' ? 'https://voyager.online' : 'https://sepolia.voyager.online')).replace(/\/+$/, '');
+  return `${base}/${kind}/${value}`;
 }
 
 export interface RoomBounds {
@@ -128,6 +173,7 @@ async function call<T>(path: string, body?: unknown): Promise<T> {
 
 export const api = {
   info: () => call<Info>('/api/info'),
+  health: () => call<Health>('/api/health'),
   rounds: () => call<RoundListItem[]>('/api/rounds'),
   round: (id: string) => call<PublicSnapshot>(`/api/rounds/${id}`),
   bundle: (id: string) => call<unknown>(`/api/rounds/${id}/bundle`),
@@ -238,13 +284,17 @@ export function weiToStrk(wei: string | bigint): string {
   return frac ? `${whole}.${frac}` : `${whole}`;
 }
 
+// The words after "Every": "minute", "10 minutes", "90 seconds".
 export function fmtEvery(ms: number): string {
-  return ms >= 60_000 ? `${Math.round(ms / 60_000)} minutes` : `${Math.round(ms / 1000)} seconds`;
+  const [n, unit] = ms >= 60_000 && ms % 60_000 === 0 ? [ms / 60_000, 'minute'] : [Math.max(1, Math.round(ms / 1000)), 'second'];
+  return n === 1 ? unit : `${n} ${unit}s`;
 }
 
-// "2h 05m", "12m 30s", "40s" from seconds.
+// "3d 4h", "2h 05m", "12m 30s", "40s" from seconds.
 export function fmtSeconds(sec: number): string {
   const s = Math.max(0, Math.round(sec));
+  const d = Math.floor(s / 86400);
+  if (d > 0) return `${d}d ${Math.floor((s % 86400) / 3600)}h`;
   const h = Math.floor(s / 3600);
   const m = Math.floor((s % 3600) / 60);
   if (h > 0) return `${h}h ${String(m).padStart(2, '0')}m`;

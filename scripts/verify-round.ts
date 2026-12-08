@@ -2,7 +2,8 @@
 // server, reads every event of the round from the CurseGame contract, and
 // replays the round with the engine against the on-chain record.
 //   node scripts/verify-round.ts <round> [server url]
-// Needs RPC_URL and GAME_ADDRESS (from .env or the environment).
+// Needs RPC_URL and GAME_ADDRESS (from the env file or the environment; ENV_FILE picks the
+// file, relative to the repo root, default .env).
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -12,8 +13,9 @@ import type { ChainRecord, ChainPurchase, RevealBundle, CreditKind } from '@curs
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const env: Record<string, string> = {};
-if (fs.existsSync(path.join(root, '.env'))) {
-  for (const l of fs.readFileSync(path.join(root, '.env'), 'utf8').split(/\r?\n/)) {
+const envFile = path.resolve(root, process.env.ENV_FILE || '.env');
+if (fs.existsSync(envFile)) {
+  for (const l of fs.readFileSync(envFile, 'utf8').split(/\r?\n/)) {
     const m = l.match(/^\s*([A-Z0-9_]+)\s*=\s*(.*)\s*$/);
     if (m) env[m[1]] = m[2];
   }

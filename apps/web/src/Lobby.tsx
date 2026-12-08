@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { fmtStrk, fmtEvery, isHouseCreator } from './api.ts';
+import { fmtStrk, fmtEvery, isHouseCreator, isTestnet, playerRoomsOpen, fmtLocalTime } from './api.ts';
 import type { Info, RoomBounds, RoundListItem } from './api.ts';
 import type { CreateRoomParams, Wallet } from './wallet.ts';
 import { Icon, Sigil } from './Sigil.tsx';
@@ -16,6 +16,8 @@ function useNow(ms = 1000) {
 
 export function fmtDuration(ms: number): string {
   const s = Math.max(0, Math.round(ms / 1000));
+  const d = Math.floor(s / 86400);
+  if (d) return `${d}d ${Math.floor((s % 86400) / 3600)}h`;
   const h = Math.floor(s / 3600);
   const m = Math.floor((s % 3600) / 60);
   const sec = s % 60;
@@ -170,15 +172,21 @@ export function Lobby(props: {
   // House wallets create rooms without a seat, so only a real seat counts for them.
   const inRoom = (r: RoundListItem) => seated(r) || (mine(r) && !house);
   const capped = bounds.full && !house;
+  // When only the operator opens rooms, nobody sees a Create button.
+  const playersOpen = playerRoomsOpen(info, props.rooms);
+  const fullStarts = info.startWhenFull === true;
   const myLive = myLiveRoom(info, rounds, wallet?.address);
   const gathering = rounds.filter((r) => r.phase === 'lobby');
+  // The next room to start, among the rooms already open (the owner opens them up to days ahead).
+  const ahead = gathering.map((r) => r.startTime).filter((t) => t * 1000 > now);
+  const nextAt = ahead.length ? Math.min(...ahead) : null;
   const live = rounds.filter((r) => ['starting', 'open', 'resolving', 'finishing'].includes(r.phase));
   const done = rounds.filter((r) => r.phase === 'ended' || r.phase === 'cancelled').slice(0, 8);
   // The hero advertises the room closest to starting that this wallet can still join:
   // most seats taken, then the earliest start.
   const next = [...gathering].filter((r) => r.players < r.maxPlayers && !inRoom(r)).sort((a, b) => b.players - a.players || a.startTime - b.startTime)[0];
   const nextIn = next ? next.startTime * 1000 - now : 0;
-  const createBtn = (big: boolean) => (
+  const createBtn = (big: boolean) => playersOpen && (
     <button
       className={big ? `${next ? 'ghost-btn' : 'btn glow'} big` : 'ghost-btn small'}
       disabled={capped}
@@ -214,6 +222,12 @@ export function Lobby(props: {
             {createBtn(true)}
             <button className="ghost-btn big" onClick={props.onHowTo}><Icon name="scroll" /> How it works</button>
           </div>
+          {(!playersOpen || nextAt !== null) && (
+            <p className="small muted schedule-note">
+              {!playersOpen && <>Rooms open at scheduled times. Follow <a href="https://x.com/moonshiftlabs" target="_blank" rel="noreferrer">@moonshiftlabs</a> on X for the next one. </>}
+              {nextAt !== null && <><Icon name="hourglass" size={14} /> Next room: <b>{fmtLocalTime(nextAt)}</b> your time (in {fmtDuration(nextAt * 1000 - now)}).</>}
+            </p>
+          )}
           {next && (
             <div className="hero-ticker">
               <span><Icon name="coin" size={16} /> {fmtStrk(next.entryFee, 3)} STRK a seat</span>
@@ -222,7 +236,7 @@ export function Lobby(props: {
               <span><Icon name="hourglass" size={16} /> {next.players < next.minPlayers ? `${next.minPlayers - next.players} more needed` : nextIn > 0 ? `curses drawn in ${fmtDuration(nextIn)}` : 'drawing now'}</span>
             </div>
           )}
-          {info.mode === 'starknet' && (
+          {info.mode === 'starknet' && isTestnet(info) && (
             <p className="small muted">
               Starknet Sepolia testnet: get test STRK from the <a href="https://starknet-faucet.vercel.app/" target="_blank" rel="noreferrer">faucet</a>.
               {(info.houseAddresses?.length ?? 0) > 0 && ` Alone in a small room? Once you join, house bots fill the table up to its minimum. They are marked "(bot)" and see only what a player sees.`}
@@ -259,11 +273,11 @@ export function Lobby(props: {
         <div className="section-head">
           <h2>Rounds</h2>
           <div className="section-tools">
-            <span className="muted small">{live.length} live · {gathering.length} gathering{Number.isFinite(bounds.maxLive) ? ` · ${bounds.live} of ${bounds.maxLive} room slots in play` : ''}</span>
+            <span className="muted small">{live.length} live · {gathering.length} gathering{playersOpen && Number.isFinite(bounds.maxLive) ? ` · ${bounds.live} of ${bounds.maxLive} room slots in play` : ''}</span>
             {createBtn(false)}
           </div>
         </div>
-        {gathering.length + live.length + done.length === 0 && <p className="muted">No rounds yet. Create the first room.</p>}
+        {gathering.length + live.length + done.length === 0 && <p className="muted">{playersOpen ? 'No rounds yet. Create the first room.' : 'No rounds yet. The first room opens at a scheduled time.'}</p>}
         <div className="round-grid">
           {[...gathering, ...live, ...done].map((r) => {
             const startsIn = r.startTime * 1000 - now;
@@ -285,7 +299,7 @@ export function Lobby(props: {
                   <div><dt>Players</dt><dd>{r.minPlayers} to {r.maxPlayers}</dd></div>
                   <div><dt>{r.phase === 'lobby' ? 'Gathered' : 'Alive'}</dt><dd>{r.survivors !== null && r.phase !== 'lobby' ? `${r.survivors} / ${r.players}` : `${r.players} / ${r.maxPlayers}`}</dd></div>
                   {r.phase === 'lobby' && (
-                    <div><dt>Starts</dt><dd>{r.players < r.minPlayers ? `needs ${r.minPlayers - r.players} more` : startsIn > 0 ? `in ${fmtDuration(startsIn)}` : 'any moment'}</dd></div>
+                    <div><dt>Starts</dt><dd>{startsIn > 86_400_000 ? fmtLocalTime(r.startTime) : r.players < r.minPlayers ? `needs ${r.minPlayers - r.players} more` : startsIn > 0 && !(fullStarts && r.players >= r.maxPlayers) ? `in ${fmtDuration(startsIn)}` : 'any moment'}</dd></div>
                   )}
                   {r.epoch !== null && r.phase !== 'lobby' && <div><dt>Epoch</dt><dd>{r.epoch}</dd></div>}
                 </dl>
@@ -305,7 +319,7 @@ export function Lobby(props: {
         </div>
       </section>
 
-      {creating && (
+      {creating && playersOpen && (
         <CreateRoom info={info} rooms={props.rooms} rounds={rounds} wallet={wallet} onCreate={props.onCreate} onConnect={props.onConnect} onOpen={onOpen} onClose={() => setCreating(false)} />
       )}
 

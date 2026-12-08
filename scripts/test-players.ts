@@ -6,7 +6,7 @@
 //                                                seconds) and joins it automatically
 //   node scripts/test-players.ts join <round>    every other player pays the room's entry fee
 //   node scripts/test-players.ts play <round>    sign in and play through the server API
-// Keys live in data/test-players.json (gitignored). Sepolia only.
+// Keys live in data/test-players.json (gitignored). Sepolia only. ENV_FILE picks the env file (default .env).
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -18,7 +18,7 @@ import { roundCreatedId } from '../packages/server/src/starknet-chain.ts';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const env: Record<string, string> = {};
-for (const l of fs.readFileSync(path.join(root, '.env'), 'utf8').split(/\r?\n/)) {
+for (const l of fs.readFileSync(path.resolve(root, process.env.ENV_FILE || '.env'), 'utf8').split(/\r?\n/)) {
   const m = l.match(/^\s*([A-Z0-9_]+)\s*=\s*(.*)\s*$/);
   if (m) env[m[1]] = m[2];
 }

@@ -21,6 +21,7 @@ export interface ChainRound {
   purchaseCount: number; // Purchased + AntidoteWon events so far
   lastProgress: number;
   finalizeAfter: number;
+  treasuryClaimed: boolean; // claim_treasury done (always false in local mode)
   antidoteSettled: boolean;
   antidoteVoid: boolean;
   antidoteWinner: string | null;
@@ -93,7 +94,11 @@ export interface ChainAdapter {
   getRound(id: string, maxAgeMs?: number): Promise<ChainRound>;
   // Fate creates a room without joining it. Returns the new round id.
   createRound(startTime: number, entryFee: bigint, minPlayers: number, maxPlayers: number): Promise<string>;
+  // The bounds can change on-chain at any time (set_room_bounds): adapters
+  // re-read them, together with timing.challengeSeconds, every so often.
   rooms(maxAgeMs?: number): Promise<RoomBounds>;
+  // Fate's STRK balance in wei (one view call). Absent in local mode.
+  fateBalance?(): Promise<bigint>;
   // Fate calls. Each returns once the transaction is accepted.
   startRound(id: string, playersHash: string, playerCount: number, secretCommit: string): Promise<void>;
   setupSeed(id: string): Promise<string>; // waits until the setup randomness is readable
@@ -105,6 +110,11 @@ export interface ChainAdapter {
   settleAntidote(id: string): Promise<boolean>;
   submitResult(id: string, bundleHash: string, amounts: bigint[]): Promise<void>;
   cancelRound(id: string): Promise<void>;
+  // Treasury calls (starknet only). Anyone may send them; the STRK always goes
+  // to the treasury address in the contract config.
+  claimTreasury?(id: string): Promise<void>;
+  forfeits?(): Promise<bigint>; // Antidote forfeits waiting for claim_forfeits
+  claimForfeits?(): Promise<void>;
   now(): Promise<number>; // chain time, unix seconds
   // Indexing
   purchasesSince(id: string, seen: Set<string>): Promise<Purchase[]>;

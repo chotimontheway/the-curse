@@ -1,10 +1,11 @@
 import { useEffect } from 'react';
-import { fmtEvery, fmtSeconds, weiToStrk } from './api.ts';
+import { fmtEvery, fmtSeconds, weiToStrk, playerRoomsOpen } from './api.ts';
 import type { Info } from './api.ts';
 
 export function HowTo({ info, onClose }: { info: Info; onClose: () => void }) {
   const c = info.config;
   const r = info.rooms;
+  const playersOpen = playerRoomsOpen(info, r ?? null);
   const pct = (bps: number) => `${+(bps / 100).toFixed(2)}%`;
   const passSteps = Array.from({ length: Math.min(c.maxPassPurchases, 5) }, (_, i) => pct(c.passBps + c.passStepBps * i)).join(', ');
   const plural = (n: number, w: string) => `${n} ${w}${n === 1 ? '' : 's'}`;
@@ -22,8 +23,12 @@ export function HowTo({ info, onClose }: { info: Info; onClose: () => void }) {
           <li>
             <b>Rooms.</b> Every room sets its own entry fee and size
             {r ? `: ${weiToStrk(r.minEntryFee)} to ${weiToStrk(r.maxEntryFee)} STRK a seat, ${r.minPlayersFloor} to ${r.maxPlayersCap} players` : ''}. The entry fees form the pot.
-            Anyone can create a room: the creator takes its first seat and pays its fee{r ? `. A player can open a room while fewer than ${r.maxLiveRounds} rooms are in play` : ''}, and each wallet may have one live room of its own at a time.
-            A room starts once its minimum has joined and its start time has passed. If it never fills, it can be cancelled {fmtSeconds(info.timing.cancelGrace)} after its start time and every fee comes back.
+            {' '}{playersOpen ? (
+              <>Anyone can create a room: the creator takes its first seat and pays its fee{r ? `. A player can open a room while fewer than ${r.maxLiveRounds} rooms are in play` : ''}, and each wallet may have one live room of its own at a time.</>
+            ) : (
+              <>Rooms open at scheduled times, and anyone can take a seat until a room is full.</>
+            )}
+            {' '}A room starts once its minimum has joined and its start time has passed{info.startWhenFull ? ', or as soon as it is full' : ''}. If it never fills, it can be cancelled {fmtSeconds(info.timing.cancelGrace)} after its start time and every fee comes back.
           </li>
           <li><b>Curses are hidden.</b> About one villager in {c.curseDivisor} holds a curse. Nobody is told, including the holder.</li>
           <li><b>Read the list.</b> Every {fmtEvery(info.epochMs)} an At Risk list is posted. It always includes every holder, plus random innocents. A name that keeps appearing epoch after epoch is probably cursed.</li>

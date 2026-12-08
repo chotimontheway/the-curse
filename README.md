@@ -3,7 +3,7 @@
 **A hidden-information survival game on Starknet. Somebody in the village is cursed. Nobody knows who, not even them.**
 
 Live demo (Starknet Sepolia): **https://curse.moonshiftlabs.xyz**
-Game contract: [`0x64e132089a276ba37b0ef34ab7caff3c7c948d039946a67ff939e2c04ae7cc6`](https://sepolia.voyager.online/contract/0x64e132089a276ba37b0ef34ab7caff3c7c948d039946a67ff939e2c04ae7cc6)
+Game contract: [`0x6de9fec10b188a30f289653ded654926aefe8bf05a7fb854ee187ae1ff527d5`](https://sepolia.voyager.online/contract/0x6de9fec10b188a30f289653ded654926aefe8bf05a7fb854ee187ae1ff527d5)
 
 ## The game
 
@@ -44,7 +44,7 @@ A game where the holder is blind needs someone to hold the secret state. In The 
 3. **Fate cannot choose the randomness.** Each epoch's randomness is the Poseidon hash of the block right after the commit, readable only 11 blocks later.
 4. **The secret is committed up front.** Every secret draw (holders, cards, fuses) also mixes in a round secret. Fate commits to that secret in `start_round`, before the setup block exists. Nobody can rebuild the hidden state from public randomness, and Fate cannot pick a convenient secret afterwards.
 5. **Everything is replayable.** Each epoch, Fate posts the hash of the next state and the public list. At the end it posts the payouts plus the hash of a full reveal bundle: moves, secret and every intermediate state. Payouts unlock only after a challenge window.
-6. **Exits always exist.** If Fate stalls or freezes, anyone can cancel the round and every player takes back exactly what they paid, Antidote deposits included.
+6. **Exits always exist.** If Fate stalls or freezes, anyone can cancel the round and every player takes back exactly what they paid, Antidote deposits included. The one exception: a sealed bid that was never revealed in an auction that already settled still loses 10% of its deposit, the same rule as in a finished round.
 
 Anyone can check a finished round in two ways. In the browser, the "Verify this round" button downloads the bundle and replays every epoch with the same engine. From the command line, use `scripts/verify-round.ts`, which rebuilds the record from on-chain events and storage.
 
@@ -53,13 +53,13 @@ What you still trust Fate with: during a round, Fate sees the hidden state, as a
 ## Architecture
 
 ```
-contracts/          Cairo: CurseGame (rooms, escrow, commitments, randomness, auction, payouts) + 85 tests
+contracts/          Cairo: CurseGame (rooms, escrow, commitments, randomness, auction, payouts) + 104 tests
 packages/engine     Deterministic game engine shared by server, verifier and browser (31 tests)
 packages/protocol   Session keys and signed actions (players sign moves with a key kept in the browser)
-packages/server     Fate: runs rounds, talks to the contract, serves the API and the web app
+packages/server     Fate: runs rounds, talks to the contract, serves the API and the web app (10 tests)
 packages/sim        Balance simulator (cli.ts) and item balance experiments (balance.ts)
 apps/web            React + Vite front end (Argent X or Braavos through get-starknet)
-scripts/            deploy, test players, round verifier, chain status
+scripts/            deploy, test players, round verifier, chain status, room bounds, open room
 ```
 
 Each round runs through these steps:
@@ -79,12 +79,13 @@ The public demo rooms need at least 4 players, so a single visitor cannot fill a
 
 ## Proof run on Sepolia
 
-Round 1 on the contract above, played by 8 real Sepolia accounts through the API. One account created the room (1 STRK, 4 to 8 players) and took seat 0, and seven more joined:
+Round 2 on the contract above, played by 8 real Sepolia accounts through the live site's API. One account created the room (1 STRK, 4 to 8 players) and took seat 0, and seven more joined:
 
-- 29 epochs, 3 purchases (a pass, a Charm, and the winning Antidote bid) and an 8.8 STRK pot. The Antidote went to a sealed 0.3 STRK bid. Its winner drank it, learned they were clean, and took back the rest of the deposit.
-- A second room from the creator's wallet while the first was live was refused on-chain.
-- Every payout claimed, then the treasury share. The contract balance went back to 0.
-- `node scripts/verify-round.ts 1`: all 29 epochs, the secret commitment, every purchase and every payout check out. The bundle hash matches the one posted on-chain.
+- 27 epochs, 3 purchases (a pass, a Charm, and the winning Antidote bid) and a 9 STRK pot. Two sealed Antidote bids were both revealed; the 0.5 STRK bid won, its holder drank it, and both bidders took back their deposits.
+- Every payout claimed (8.1 STRK, 90% of the pot), then the treasury share. The contract balance went back to 0.
+- `node scripts/verify-round.ts 2`: all 27 epochs, the secret commitment, every purchase and every payout check out. The bundle hash matches the one posted on-chain.
+
+The same contract code was also rehearsed with the mainnet launch settings (50 STRK entry, 4 to 12 players, rooms opened only by the owner, 60 s epochs): an 8-player round with a 450 STRK pot, a 50 STRK Antidote deposit path, all claims, and a clean `verify-round`.
 
 ## Run it
 
@@ -92,7 +93,7 @@ Requirements: Node 24+, and for the contracts [Scarb](https://docs.swmansion.com
 
 ```bash
 npm install
-npm test                      # engine tests
+npm test                      # engine and server tests
 cd contracts && scarb cairo-test && cd ..
 
 # Local mode: no chain, bots fill the room up to one seat short, play at http://localhost:8820
@@ -108,6 +109,28 @@ node scripts/new-account.ts   # creates a deployer account, fund it with Sepolia
 PROFILE=quick node scripts/deploy.ts   # declares and deploys CurseGame, writes the addresses to .env
 MODE=starknet npm run server
 ```
+
+Every script reads `ENV_FILE` (relative to the repo root, default `.env`), so a mainnet file never touches the Sepolia `.env`. Name it with a `.env` ending such as `mainnet.env` so git ignores it; the scripts refuse a key file that git would commit.
+
+Starknet mode, on mainnet (two machines; the owner key never goes to the VPS, Fate's key is made on the VPS). The keys of each file are listed at the end of `.env.example`:
+
+```bash
+# VPS, in a separate mainnet checkout with a fresh .env (never the Sepolia folder):
+# create Fate, give its address to the owner, fund it, then run it again to deploy the account
+ROLE=fate node scripts/new-account.ts
+
+# Owner PC: mainnet.env holds a mainnet RPC_URL, EXPECT_CHAIN=SN_MAIN, FATE_ADDRESS,
+# TREASURY_ADDRESS and ALLOW_MAINNET=yes
+ENV_FILE=mainnet.env node scripts/new-account.ts   # the owner (deployer) account, fund it
+(cd contracts && scarb build)
+ENV_FILE=mainnet.env node scripts/deploy.ts               # prints the full config, sends nothing
+ENV_FILE=mainnet.env CONFIRM=yes node scripts/deploy.ts   # deploys; copy the printed keys to the VPS .env
+
+# Room bounds: checks and prints, and sends only when you add --yes (see --help)
+ENV_FILE=mainnet.env node scripts/set-room-bounds.ts --max-live-rounds 4
+```
+
+The owner opens rooms on the owner page of the site (`#/admin`), connected with the owner account in a browser wallet: pick the start time (up to 7 days ahead on mainnet), the entry fee and the player range, and sign. The page also cancels a room that has not started. Fate claims each round's treasury share once its challenge window ends; anything it could not claim is added to the owner's next room transaction.
 
 Verify any finished round:
 

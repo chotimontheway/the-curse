@@ -568,7 +568,7 @@ function AntidoteMoney(props: { info: Info; snap: PublicSnapshot; me: PrivateSna
   return (
     <div className="panel">
       <h3><Icon name="scroll" /> Antidote auction</h3>
-      <p className="muted small">One Antidote exists this round. Sealed bids; the highest bid wins and pays that bid. Losing bids come back in full. A bid that is never revealed loses 10%.</p>
+      <p className="muted small">One Antidote exists this round. Sealed bids; the highest bid wins and pays that bid. Losing bids come back in full. A bid that is never revealed loses 10% of its deposit, unless you are taken before the reveals close.</p>
       {now < from && <p className="small">Bidding opens in <b>{fmtSeconds(from - now)}</b>.</p>}
       {now >= from && now < to && !committed && (
         wallet.kind === 'dev' ? (
@@ -691,7 +691,7 @@ function Gathering(props: { info: Info; snap: PublicSnapshot; wallet: Wallet | n
       <p className="lede">
         {c && c.players.length < c.minPlayers
           ? `The curse needs ${c.minPlayers - c.players.length} more soul${c.minPlayers - c.players.length === 1 ? '' : 's'} before it can be drawn. ${startsIn > 0 ? `Even then, not before ${fmtDuration(startsIn)} from now.` : 'It starts as soon as they arrive.'}`
-          : startsIn > 0 ? `The curses are drawn in ${fmtDuration(startsIn)}.` : 'The curses are being drawn.'}
+          : startsIn > 0 && !(info.startWhenFull && c && full) ? `The curses are drawn in ${fmtDuration(startsIn)}.` : 'The curses are being drawn.'}
       </p>
       {c && info.mode === 'starknet' && c.players.length < c.minPlayers && <p className="muted small">If the lobby is not full {fmtSeconds(info.timing.cancelGrace)} after its start time, it closes and every entry fee can be taken back.</p>}
       <StallNotice snap={snap} info={info} wallet={props.wallet} toast={props.toast} refresh={props.refreshMe} />

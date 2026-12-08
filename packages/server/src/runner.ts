@@ -86,6 +86,15 @@ export interface RunnerOptions {
   secretScope: string;
   fateReceiptKey: string;
   store: Store;
+  // Start a full room before its start time (default true). Off, a full room
+  // still waits for start_time, so a posted time stays true.
+  startWhenFull?: boolean;
+}
+
+// A lobby starts once the minimum has joined and its start time has come, or
+// earlier when it is full and startWhenFull is on.
+export function readyToStart(players: number, minPlayers: number, maxPlayers: number, startTime: number, now: number, startWhenFull: boolean): boolean {
+  return players >= minPlayers && (now >= startTime || (startWhenFull && players >= maxPlayers));
 }
 
 export class RoundRunner extends EventEmitter {
@@ -238,8 +247,7 @@ export class RoundRunner extends EventEmitter {
         this.emitPublic();
         return;
       }
-      const ready = cr.players.length >= cr.minPlayers && (now >= cr.startTime || cr.players.length >= cr.maxPlayers);
-      if (!ready) return;
+      if (!readyToStart(cr.players.length, cr.minPlayers, cr.maxPlayers, cr.startTime, now, this.o.startWhenFull ?? true)) return;
       // Read the player list fresh: start_round rejects a stale count.
       const fresh = await this.o.chain.getRound(this.roundId, 0);
       const players = fresh.players.map(normalizeAddress);

@@ -146,6 +146,9 @@ p { margin: 0 0 0.7em; }
 main { padding: clamp(14px, 3vw, 34px); max-width: 1500px; margin: 0 auto; }
 
 .boot, .fatal { min-height: 60vh; display: grid; place-content: center; text-align: center; gap: 14px; justify-items: center; }
+.site-foot { text-align: center; padding: 6px 16px 26px; overflow-wrap: anywhere; }
+.site-foot a { text-decoration: none; }
+.site-foot a:hover { color: var(--gold); text-decoration: underline; }
 
 /* =========================================================
    LOBBY
@@ -198,6 +201,9 @@ main { padding: clamp(14px, 3vw, 34px); max-width: 1500px; margin: 0 auto; }
 .lede { font-size: 16.5px; color: #d6cabb; max-width: 58ch; }
 .lede b { color: var(--gold2); font-weight: 650; }
 .hero-cta { display: flex; gap: 12px; flex-wrap: wrap; margin-top: 26px; }
+.schedule-note { margin-top: 16px; }
+.schedule-note a, .schedule-note b { color: var(--gold); }
+.schedule-note .icon { color: var(--gold); }
 .hero-ticker { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 18px; }
 .hero-ticker span { display: inline-flex; align-items: center; gap: 7px; padding: 6px 12px; border-radius: 999px; font-size: 13px; color: #e2d6c4; background: rgba(10, 8, 14, 0.6); border: 1px solid var(--line2); backdrop-filter: blur(6px); }
 .hero-ticker .icon { color: var(--gold); }
@@ -516,6 +522,8 @@ main { padding: clamp(14px, 3vw, 34px); max-width: 1500px; margin: 0 auto; }
 .toast { padding: 12px 16px 12px 18px; border-radius: 12px; background: linear-gradient(180deg, #241d2d, #1a1421); border: 1px solid var(--line2); border-left: 3px solid var(--gold); box-shadow: 0 14px 44px rgba(0, 0, 0, 0.55); font-size: 14px; animation: rise 0.25s ease both; }
 .toast.bad { border-left-color: var(--ember2); }
 .toast.good { border-left-color: var(--good); }
+.toast a { color: var(--gold); word-break: break-all; }
+.toast-x { margin-left: 6px; }
 
 /* ---------- create a room ---------- */
 .create-modal { max-width: 560px; padding: 30px 30px 26px; background: radial-gradient(460px 240px at 50% -40px, rgba(224, 70, 78, 0.16), transparent 70%), radial-gradient(500px 220px at 50% 0%, rgba(240, 180, 76, 0.07), transparent 70%), linear-gradient(180deg, #1d1725, #120e17); }
@@ -636,3 +644,26 @@ main { padding: clamp(14px, 3vw, 34px); max-width: 1500px; margin: 0 auto; }
   .stat-v { font-size: 18px; }
   .ring { transform: scale(0.85); transform-origin: left center; }
 }
+
+/* ---------- owner page (#/admin) ---------- */
+.admin { max-width: 1100px; margin: 0 auto; padding: 36px 24px 60px; display: grid; gap: 20px; }
+.admin h1 { font-family: var(--display); font-size: 34px; margin: 4px 0 8px; }
+.admin-head p { max-width: 720px; }
+.admin-grid { display: grid; grid-template-columns: minmax(300px, 380px) 1fr; gap: 20px; align-items: start; }
+.admin-card { background: linear-gradient(180deg, var(--surface2), var(--surface)); border: 1px solid var(--line2); border-radius: var(--radius); padding: 22px 24px; display: grid; gap: 12px; align-content: start; }
+.admin-card.warn { border-color: rgba(224, 70, 78, 0.5); }
+.admin-card h2 { font-family: var(--display); font-size: 18px; margin: 0; display: flex; align-items: center; gap: 8px; color: var(--gold2); }
+.admin-card h2.admin-sub { margin-top: 14px; }
+.admin-card p { margin: 0; }
+.admin-form fieldset { border: 0; padding: 0; margin: 0; display: grid; gap: 10px; min-width: 0; }
+.admin-form label { display: grid; gap: 5px; font-size: 13px; color: var(--muted); }
+.admin-form input { font: inherit; font-size: 15px; color: var(--text); background: var(--bg2); border: 1px solid var(--line2); border-radius: 10px; padding: 9px 12px; color-scheme: dark; }
+.admin-form input:focus { outline: none; border-color: rgba(240, 180, 76, 0.6); }
+.admin-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.admin-table { width: 100%; border-collapse: collapse; font-size: 14px; }
+.admin-table th { text-align: left; font-weight: 600; font-size: 12px; color: var(--muted); padding: 6px 8px; border-bottom: 1px solid var(--line2); }
+.admin-table td { padding: 10px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+.admin-table .block { display: block; margin-top: 2px; }
+.warn-text { color: #ffb0a6; }
+.admin .mono { font-family: var(--mono); word-break: break-all; }
+@media (max-width: 820px) { .admin-grid { grid-template-columns: 1fr; } }

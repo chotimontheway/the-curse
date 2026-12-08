@@ -121,6 +121,7 @@ pub struct PlayerStats {
     pub antidote_withdrawn: bool,
     pub charms_bought: u32,
     pub mirrors_bought: u32,
+    pub eliminated_at: u64, // block time of the elimination, 0 while alive
 }
 
 #[starknet::interface]
@@ -130,6 +131,16 @@ pub trait ICurseGame<TState> {
     // owner
     fn set_fate(ref self: TState, fate: ContractAddress);
     fn set_treasury(ref self: TState, treasury: ContractAddress);
+    fn set_room_bounds(
+        ref self: TState,
+        min_entry_fee: u256,
+        max_entry_fee: u256,
+        min_players_floor: u32,
+        max_players_cap: u32,
+        max_live_rounds: u32,
+        max_lobby_lead: u64,
+        challenge_seconds: u64,
+    );
     fn freeze_round(ref self: TState, round: u64);
     fn resolve_round(ref self: TState, round: u64, bundle_hash: felt252, amounts: Array<u256>);
     // players
@@ -229,6 +240,7 @@ pub mod CurseGame {
         AntidoteWon: AntidoteWon,
         ResultSubmitted: ResultSubmitted,
         RoundFrozen: RoundFrozen,
+        RoomBoundsSet: RoomBoundsSet,
         Flagged: Flagged,
         Claimed: Claimed,
         Cancelled: Cancelled,
@@ -284,6 +296,16 @@ pub mod CurseGame {
     #[derive(Drop, starknet::Event)]
     pub struct RoundFrozen { #[key] pub round: u64 }
     #[derive(Drop, starknet::Event)]
+    pub struct RoomBoundsSet {
+        pub min_entry_fee: u256,
+        pub max_entry_fee: u256,
+        pub min_players_floor: u32,
+        pub max_players_cap: u32,
+        pub max_live_rounds: u32,
+        pub max_lobby_lead: u64,
+        pub challenge_seconds: u64,
+    }
+    #[derive(Drop, starknet::Event)]
     pub struct Flagged { #[key] pub round: u64, pub by: ContractAddress, pub reason: felt252 }
     #[derive(Drop, starknet::Event)]
     pub struct Claimed { #[key] pub round: u64, pub player: ContractAddress, pub amount: u256 }
@@ -299,7 +321,7 @@ pub mod CurseGame {
         assert(config.max_players_cap >= config.min_players_floor, 'players cap');
         assert(config.min_entry_fee > 0, 'min entry fee');
         assert(config.max_entry_fee >= config.min_entry_fee, 'max entry fee');
-        assert(config.max_live_rounds > 0, 'max live rounds');
+        // max_live_rounds may be 0: then only the owner and Fate open rooms.
         assert(config.max_lobby_lead > 0, 'max lobby lead');
         assert(config.randomness_delay >= 11, 'delay must be >= 11');
         assert(config.antidote_commit_start < config.antidote_commit_end, 'antidote windows');
@@ -594,6 +616,42 @@ pub mod CurseGame {
             self.config.treasury.write(treasury);
         }
 
+        // The bounds a NEW room must fit, so limits can grow step by step without a
+        // redeploy. A room keeps the fee and player range it was created with, and
+        // no running round reads these fields, except challenge_seconds, which sets
+        // the window of every result submitted after the change. max_live_rounds 0
+        // stops players from opening rooms; the owner and Fate are never capped.
+        fn set_room_bounds(
+            ref self: ContractState,
+            min_entry_fee: u256,
+            max_entry_fee: u256,
+            min_players_floor: u32,
+            max_players_cap: u32,
+            max_live_rounds: u32,
+            max_lobby_lead: u64,
+            challenge_seconds: u64,
+        ) {
+            only_owner(@self);
+            assert(min_entry_fee > 0, 'min entry fee');
+            assert(max_entry_fee >= min_entry_fee, 'max entry fee');
+            assert(min_players_floor >= 2, 'players floor');
+            assert(max_players_cap >= min_players_floor, 'players cap');
+            assert(max_lobby_lead > 0, 'max lobby lead');
+            assert(challenge_seconds > 0, 'timeouts');
+            self.config.min_entry_fee.write(min_entry_fee);
+            self.config.max_entry_fee.write(max_entry_fee);
+            self.config.min_players_floor.write(min_players_floor);
+            self.config.max_players_cap.write(max_players_cap);
+            self.config.max_live_rounds.write(max_live_rounds);
+            self.config.max_lobby_lead.write(max_lobby_lead);
+            self.config.challenge_seconds.write(challenge_seconds);
+            self.emit(
+                RoomBoundsSet {
+                    min_entry_fee, max_entry_fee, min_players_floor, max_players_cap, max_live_rounds, max_lobby_lead, challenge_seconds,
+                },
+            );
+        }
+
         fn freeze_round(ref self: ContractState, round: u64) {
             only_owner(@self);
             let rp = self.rounds.entry(round);
@@ -751,8 +809,13 @@ pub mod CurseGame {
             } else {
                 0
             };
-            // A living bidder who never revealed loses 10%, so a commit cannot be a free option.
-            let forfeit = if real_auction && !cancelled && sp.antidote_bid.read() == 0 && !sp.eliminated.read() {
+            // A bidder who never revealed loses 10% of the deposit, so a commit cannot be a
+            // free option. Only one who was taken before the reveal phase closed is excused
+            // (they could no longer reveal). Waiting to be taken later, or for a cancel after
+            // the auction settled, changes nothing.
+            let alive_at_reveal_end = !sp.eliminated.read()
+                || sp.eliminated_at.read() >= rp.open_time.read() + self.config.antidote_reveal_end.read();
+            let forfeit = if real_auction && sp.antidote_bid.read() == 0 && alive_at_reveal_end {
                 deposit / 10
             } else {
                 0
@@ -931,7 +994,9 @@ pub mod CurseGame {
                 let idx = *eliminated.at(i);
                 assert(idx < player_count, 'bad index');
                 let who = self.players.read((round, idx));
-                self.stats.entry((round, who)).eliminated.write(true);
+                let sp = self.stats.entry((round, who));
+                sp.eliminated.write(true);
+                sp.eliminated_at.write(get_block_timestamp());
                 i += 1;
             }
             rp.open_epoch.write(epoch + 1);

@@ -166,6 +166,7 @@ export class LocalChain implements ChainAdapter {
       purchaseCount: r.purchases.length,
       lastProgress: r.lastProgress,
       finalizeAfter: r.finalizeAfter,
+      treasuryClaimed: false,
       antidoteSettled: r.antidoteSettled,
       antidoteVoid: r.antidoteVoid,
       antidoteWinner: r.antidoteWinner,

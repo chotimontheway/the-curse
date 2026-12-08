@@ -1219,15 +1219,6 @@ fn test_constructor_rejects_max_fee_below_min() {
 
 #[test]
 #[should_panic]
-fn test_constructor_rejects_zero_live_rounds() {
-    let t = deploy_token();
-    let mut cfg = base_config(t);
-    cfg.max_live_rounds = 0;
-    bad_deploy(cfg);
-}
-
-#[test]
-#[should_panic]
 fn test_constructor_rejects_zero_lobby_lead() {
     let t = deploy_token();
     let mut cfg = base_config(t);
@@ -1242,4 +1233,261 @@ fn test_constructor_rejects_zero_cancel_grace() {
     let mut cfg = base_config(t);
     cfg.cancel_grace = 0;
     bad_deploy(cfg);
+}
+
+// ---------- room bounds (set_room_bounds) ----------
+
+// Mainnet launch bounds: 50 to 100 STRK, 4 to 12 players, players may not open rooms.
+fn launch_bounds(game: ICurseGameDispatcher, live: u32) {
+    as_(owner());
+    game.set_room_bounds(50 * STRK, 100 * STRK, 4, 12, live, LEAD, 43200);
+}
+
+#[test]
+fn test_room_bounds_apply_to_new_rooms_only() {
+    let (game, _) = setup();
+    as_(player(0));
+    let old = game.create_round(NOW + 600, 10 * STRK, 2, 8);
+    launch_bounds(game, 3);
+    let cfg = game.get_config();
+    assert(cfg.min_entry_fee == 50 * STRK && cfg.max_entry_fee == 100 * STRK, 'fees stored');
+    assert(cfg.min_players_floor == 4 && cfg.max_players_cap == 12, 'players stored');
+    assert(cfg.max_live_rounds == 3 && cfg.max_lobby_lead == LEAD && cfg.challenge_seconds == 43200, 'rest stored');
+    // The room opened before keeps its own fee and size, and still takes players.
+    as_(player(1));
+    game.join(old);
+    let r = game.get_round(old);
+    assert(r.entry_fee == 10 * STRK && r.min_players == 2 && r.max_players == 8, 'old room unchanged');
+    assert(r.player_count == 2 && r.pool == 20 * STRK, 'old room joined at its fee');
+    // A new room must fit the new bounds.
+    as_(player(2));
+    let fresh = game.create_round(NOW + 600, 50 * STRK, 4, 12);
+    assert(game.get_round(fresh).entry_fee == 50 * STRK, 'new room at the new floor');
+}
+
+#[test]
+fn test_room_bounds_emit_an_event() {
+    let (game, _) = setup();
+    launch_bounds(game, 0);
+    match pop_log::<CurseGame::Event>(game.contract_address).unwrap() {
+        CurseGame::Event::RoomBoundsSet(e) => {
+            assert(e.min_entry_fee == 50 * STRK && e.max_entry_fee == 100 * STRK, 'fees');
+            assert(e.min_players_floor == 4 && e.max_players_cap == 12, 'players');
+            assert(e.max_live_rounds == 0 && e.max_lobby_lead == LEAD && e.challenge_seconds == 43200, 'rest');
+        },
+        _ => panic!("expected RoomBoundsSet"),
+    }
+}
+
+#[test]
+#[should_panic(expected: ('fee too low', 'ENTRYPOINT_FAILED'))]
+fn test_room_bounds_raise_the_fee_floor() {
+    let (game, _) = setup();
+    launch_bounds(game, 3);
+    as_(player(2));
+    game.create_round(NOW + 600, 10 * STRK, 4, 12);
+}
+
+#[test]
+#[should_panic(expected: ('max players too high', 'ENTRYPOINT_FAILED'))]
+fn test_room_bounds_lower_the_player_cap() {
+    let (game, _) = setup();
+    launch_bounds(game, 3);
+    as_(player(2));
+    game.create_round(NOW + 600, 50 * STRK, 4, 13);
+}
+
+#[test]
+#[should_panic(expected: ('too many live rounds', 'ENTRYPOINT_FAILED'))]
+fn test_zero_live_rounds_stops_player_rooms() {
+    let (game, _) = setup();
+    launch_bounds(game, 0);
+    as_(player(2));
+    game.create_round(NOW + 600, 50 * STRK, 4, 12);
+}
+
+#[test]
+fn test_zero_live_rounds_still_lets_the_house_open_rooms() {
+    let (game, _) = setup();
+    launch_bounds(game, 0);
+    let a = room(game, 50 * STRK, 4, 12);
+    as_(fate());
+    let b = game.create_round(NOW + 600, 100 * STRK, 4, 12);
+    assert(game.get_round(a).status == STATUS_OPEN && game.get_round(b).status == STATUS_OPEN, 'house rooms open');
+    assert(game.live_rounds() == 2, 'counted');
+    // Players can still join a house room.
+    as_(player(0));
+    game.join(a);
+    assert(game.get_round(a).player_count == 1, 'player joined');
+}
+
+#[test]
+fn test_constructor_accepts_zero_live_rounds() {
+    let token_addr = deploy_token();
+    let mut cfg = base_config(token_addr);
+    cfg.max_live_rounds = 0;
+    let game = ICurseGameDispatcher { contract_address: deploy_game(cfg) };
+    assert(game.get_config().max_live_rounds == 0, 'stored');
+    as_(owner());
+    game.create_round(NOW, 10 * STRK, 2, 4);
+    assert(game.live_rounds() == 1, 'house room');
+}
+
+#[test]
+fn test_new_challenge_window_applies_to_later_results() {
+    let (game, _, round) = playing_round(3);
+    as_(owner());
+    game.set_room_bounds(1 * STRK, 100 * STRK, 2, 10, MAX_LIVE, LEAD, 600);
+    set_block_timestamp(NOW + 5000);
+    finish(game, round, array![20 * STRK, 5 * STRK, 2 * STRK]);
+    assert(game.get_round(round).finalize_after == NOW + 5000 + 600, 'new window');
+}
+
+#[test]
+#[should_panic(expected: ('only owner', 'ENTRYPOINT_FAILED'))]
+fn test_room_bounds_only_owner() {
+    let (game, _) = setup();
+    as_(player(0));
+    game.set_room_bounds(1 * STRK, 100 * STRK, 2, 10, 0, LEAD, 600);
+}
+
+#[test]
+#[should_panic(expected: ('only owner', 'ENTRYPOINT_FAILED'))]
+fn test_room_bounds_not_fate() {
+    let (game, _) = setup();
+    as_(fate());
+    game.set_room_bounds(1 * STRK, 100 * STRK, 2, 10, 0, LEAD, 600);
+}
+
+#[test]
+#[should_panic(expected: ('min entry fee', 'ENTRYPOINT_FAILED'))]
+fn test_room_bounds_reject_zero_fee() {
+    let (game, _) = setup();
+    as_(owner());
+    game.set_room_bounds(0, 100 * STRK, 2, 10, 0, LEAD, 600);
+}
+
+#[test]
+#[should_panic(expected: ('max entry fee', 'ENTRYPOINT_FAILED'))]
+fn test_room_bounds_reject_max_fee_below_min() {
+    let (game, _) = setup();
+    as_(owner());
+    game.set_room_bounds(50 * STRK, 49 * STRK, 2, 10, 0, LEAD, 600);
+}
+
+#[test]
+#[should_panic(expected: ('players floor', 'ENTRYPOINT_FAILED'))]
+fn test_room_bounds_reject_floor_below_two() {
+    let (game, _) = setup();
+    as_(owner());
+    game.set_room_bounds(1 * STRK, 100 * STRK, 1, 10, 0, LEAD, 600);
+}
+
+#[test]
+#[should_panic(expected: ('players cap', 'ENTRYPOINT_FAILED'))]
+fn test_room_bounds_reject_cap_below_floor() {
+    let (game, _) = setup();
+    as_(owner());
+    game.set_room_bounds(1 * STRK, 100 * STRK, 6, 5, 0, LEAD, 600);
+}
+
+#[test]
+#[should_panic(expected: ('max lobby lead', 'ENTRYPOINT_FAILED'))]
+fn test_room_bounds_reject_zero_lead() {
+    let (game, _) = setup();
+    as_(owner());
+    game.set_room_bounds(1 * STRK, 100 * STRK, 2, 10, 0, 0, 600);
+}
+
+#[test]
+#[should_panic(expected: ('timeouts', 'ENTRYPOINT_FAILED'))]
+fn test_room_bounds_reject_zero_challenge() {
+    let (game, _) = setup();
+    as_(owner());
+    game.set_room_bounds(1 * STRK, 100 * STRK, 2, 10, 0, LEAD, 0);
+}
+
+// ---------- Antidote forfeit is decided by the bidder's state when reveals close ----------
+
+// player(0) seals 7 STRK with a 20 STRK deposit and never reveals; player(1) reveals 9 and wins.
+fn auction_with_a_silent_bidder(game: ICurseGameDispatcher, round: u64) -> u64 {
+    let open = game.get_round(round).open_time;
+    set_block_timestamp(open + 13 * 3600);
+    as_(player(0));
+    game.antidote_commit(round, bid_hash(7 * STRK, 's0', player(0)), 20 * STRK);
+    as_(player(1));
+    game.antidote_commit(round, bid_hash(9 * STRK, 's1', player(1)), 15 * STRK);
+    open
+}
+
+#[test]
+fn test_silent_bidder_taken_after_reveals_still_forfeits() {
+    let (game, token, round) = playing_round(3);
+    let open = auction_with_a_silent_bidder(game, round);
+    set_block_timestamp(open + 18 * 3600 + 5);
+    as_(player(1));
+    game.antidote_reveal(round, 9 * STRK, 's1');
+    set_block_timestamp(open + 19 * 3600);
+    game.antidote_settle(round);
+    // Waiting until taken does not dodge the forfeit any more.
+    resolve_epoch(game, round, 1, array![0], false);
+    assert(game.player_stats(round, player(0)).eliminated_at == open + 19 * 3600, 'time of death');
+    let b = token.balance_of(player(0));
+    as_(player(0));
+    game.antidote_withdraw(round);
+    assert(token.balance_of(player(0)) - b == 18 * STRK, '90% back');
+    assert(game.forfeits() == 2 * STRK, 'forfeit kept');
+}
+
+#[test]
+fn test_silent_bidder_taken_during_reveals_is_excused() {
+    let (game, token, round) = playing_round(3);
+    let open = auction_with_a_silent_bidder(game, round);
+    set_block_timestamp(open + 18 * 3600 + 5);
+    // Taken while the reveal phase is still open: they can no longer reveal.
+    resolve_epoch(game, round, 0, array![0], false);
+    as_(player(1));
+    game.antidote_reveal(round, 9 * STRK, 's1');
+    set_block_timestamp(open + 19 * 3600);
+    game.antidote_settle(round);
+    let b = token.balance_of(player(0));
+    as_(player(0));
+    game.antidote_withdraw(round);
+    assert(token.balance_of(player(0)) - b == 20 * STRK, 'all back');
+    assert(game.forfeits() == 0, 'no forfeit');
+}
+
+#[test]
+fn test_cancel_after_settle_does_not_waive_the_forfeit() {
+    let (game, token, round) = playing_round(3);
+    let open = auction_with_a_silent_bidder(game, round);
+    set_block_timestamp(open + 18 * 3600 + 5);
+    as_(player(1));
+    game.antidote_reveal(round, 9 * STRK, 's1');
+    set_block_timestamp(open + 19 * 3600);
+    game.antidote_settle(round);
+    // Fate stalls and the round is cancelled; the silent bidder withdraws only now.
+    set_block_timestamp(open + 19 * 3600 + 86400);
+    as_(player(2));
+    game.cancel_round(round);
+    let b = token.balance_of(player(0));
+    as_(player(0));
+    game.antidote_withdraw(round);
+    assert(token.balance_of(player(0)) - b == 18 * STRK, '90% back');
+    assert(game.forfeits() == 2 * STRK, 'forfeit kept');
+}
+
+#[test]
+fn test_cancel_before_settle_refunds_every_deposit() {
+    let (game, token, round) = playing_round(3);
+    let open = auction_with_a_silent_bidder(game, round);
+    // Fate stalls before the auction settles: no real auction, every deposit comes back.
+    set_block_timestamp(open + 13 * 3600 + 86400);
+    as_(player(2));
+    game.cancel_round(round);
+    let b = token.balance_of(player(0));
+    as_(player(0));
+    game.antidote_withdraw(round);
+    assert(token.balance_of(player(0)) - b == 20 * STRK, 'all back');
+    assert(game.forfeits() == 0, 'no forfeit');
 }

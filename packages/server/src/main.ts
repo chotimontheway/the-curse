@@ -4,10 +4,10 @@ import { fileURLToPath } from 'node:url';
 import { randomBytes } from 'node:crypto';
 import { withConfig, engineProfile } from '@curse/engine';
 import type { GameConfig, ProfileName } from '@curse/engine';
-import { stark, RpcProvider } from 'starknet';
+import { stark, shortString, RpcProvider } from 'starknet';
 import { RoundRunner } from './runner.ts';
 import { Store } from './store.ts';
-import { LocalChain, localRules } from './local-chain.ts';
+import { LocalChain, localRules, LOCAL_FATE } from './local-chain.ts';
 import { parseStrk, formatStrk, strkNumber } from './prices.ts';
 import { BotManager } from './bots.ts';
 import { House, loadHouseWallets } from './house.ts';
@@ -15,6 +15,10 @@ import { createServer } from './http.ts';
 import type { AppContext } from './http.ts';
 import type { ChainAdapter, ChainRound, RoomBounds } from './chain.ts';
 import { publicKeyOf, normalizeAddress } from '@curse/protocol';
+import { bootError, chainDefaults, MAINNET, stampConsole } from './boot.ts';
+import { TreasuryKeeper } from './treasury.ts';
+
+stampConsole();
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, '../../..');
@@ -83,7 +87,17 @@ let profile: ProfileName;
 let houseCreators: { owner: string; fate: string } | null = null;
 // The largest room minimum the house fills (0 without house players).
 let houseMaxMin = 0;
+// A wrong chain (EXPECT_CHAIN, also against LOCAL when MODE is missing), or
+// mainnet without explicit EPOCH_MS and PROFILE, stops the boot here.
+function guardBoot(chainId: string): void {
+  const refused = bootError({ chainId, expectChain: env('EXPECT_CHAIN'), epochMs: env('EPOCH_MS'), profile: env('PROFILE') });
+  if (refused) {
+    console.error(`[boot] ${refused}`);
+    process.exit(1);
+  }
+}
 if (MODE === 'local') {
+  guardBoot('LOCAL');
   profile = env('PROFILE', 'quick') as ProfileName;
   base = baseConfig(profile, {});
   const lr = localRules(base, {
@@ -109,6 +123,9 @@ if (MODE === 'local') {
 } else {
   const { StarknetChain } = await import('./starknet-chain.ts');
   provider = new RpcProvider({ nodeUrl: env('RPC_URL')! });
+  // Before any contract call: a mainnet RPC_URL with a Sepolia GAME_ADDRESS (or
+  // the reverse) must stop with this message, not a raw get_config error.
+  guardBoot(shortString.decodeShortString(await provider.getChainId()));
   const sc = new StarknetChain({
     provider,
     gameAddress: env('GAME_ADDRESS')!,
@@ -174,8 +191,40 @@ const DATA_DIR = path.resolve(root, env('DATA_DIR', MODE === 'local' ? 'data/loc
 const store = new Store(DATA_DIR);
 if (MODE === 'local') store.clearRounds();
 
+// Settings whose defaults depend on the chain (see boot.ts).
+const defaults = chainDefaults(chain.chainId);
+const AUTO = env('AUTO_ROUNDS', defaults.autoRounds) !== '0';
+const START_WHEN_FULL = env('START_WHEN_FULL', defaults.startWhenFull) !== '0';
+
+// Fate's gas reserve: a warning below FATE_WARN_STRK, and below FATE_MIN_STRK
+// no automatic rooms and no treasury claims. Running rounds always continue.
+const FATE_WARN = parseStrk(env('FATE_WARN_STRK', defaults.fateWarnStrk)!);
+const FATE_MIN = parseStrk(env('FATE_MIN_STRK', defaults.fateMinStrk)!);
+const FATE_CHECK_MS = 3 * 60_000;
+const fate = { balance: null as bigint | null, warn: false, low: false, at: 0 };
+async function checkFate(): Promise<void> {
+  if (!chain.fateBalance) return;
+  fate.at = Date.now();
+  const bal = await chain.fateBalance();
+  const wasLow = fate.low;
+  fate.balance = bal;
+  fate.warn = bal < FATE_WARN;
+  fate.low = bal < FATE_MIN;
+  if (fate.low) console.error(`[fate] balance ${formatStrk(bal)} STRK is below FATE_MIN_STRK ${formatStrk(FATE_MIN)}: no new rooms until it is topped up, running rounds continue`);
+  else if (fate.warn) console.warn(`[fate] balance ${formatStrk(bal)} STRK is below FATE_WARN_STRK ${formatStrk(FATE_WARN)}: top it up`);
+  else if (wasLow) console.log(`[fate] balance ${formatStrk(bal)} STRK: new rooms allowed again`);
+}
+await checkFate().catch((e) => console.warn('[fate] balance read failed:', (e as Error).message));
+
+
+// TREASURY_AUTO (default 1): Fate claims each finished round's treasury share
+// once its challenge window is over, and the Antidote forfeits (treasury.ts).
+const treasury = chain.claimTreasury ? new TreasuryKeeper({ chain, auto: env('TREASURY_AUTO', '1') !== '0' }) : null;
+
 const runners = new Map<string, RoundRunner>();
 const botPlan = new Map<string, { target: number; actedEpoch: number; delayMs: number }>();
+// When any round last closed an epoch (unix ms), for /api/health.
+let lastEpochAt: number | null = null;
 
 function addRunner(id: string): RoundRunner {
   const r = new RoundRunner({
@@ -187,9 +236,13 @@ function addRunner(id: string): RoundRunner {
     secretScope: scope,
     fateReceiptKey: secrets.receipt,
     store,
+    startWhenFull: START_WHEN_FULL,
   });
   r.on('error', (err) => console.error(`[round ${id}]`, (err as Error).message));
-  r.on('epoch', (log) => console.log(`[round ${id}] epoch ${log.epoch}: ${log.survivors} alive, ${log.eliminated.length} out, ${log.cursesActive} curses${log.ended ? `, WINNER #${log.winner}` : ''}`));
+  r.on('epoch', (log) => {
+    lastEpochAt = Date.now();
+    console.log(`[round ${id}] epoch ${log.epoch}: ${log.survivors} alive, ${log.eliminated.length} out, ${log.cursesActive} curses${log.ended ? `, WINNER #${log.winner}` : ''}`);
+  });
   runners.set(id, r);
   return r;
 }
@@ -205,19 +258,28 @@ const roomsInfo = (b: RoomBounds) => ({
   liveRounds: b.liveRounds,
 });
 
+// A Fate room's fee (STRK, default the minimum fee) and player range, all
+// clamped to the current bounds.
+function pickRoom(b: RoomBounds, feeStrk: string | undefined, minPlayers: string, maxPlayers: string) {
+  const clampFee = (x: bigint) => (x < b.minEntryFee ? b.minEntryFee : x > b.maxEntryFee ? b.maxEntryFee : x);
+  const clamp = (x: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, Math.floor(x)));
+  const fee = clampFee(feeStrk ? parseStrk(feeStrk) : b.minEntryFee);
+  const min = clamp(Number(minPlayers), b.minPlayersFloor, b.maxPlayersCap);
+  const max = clamp(Number(maxPlayers), min, b.maxPlayersCap);
+  return { fee, min, max };
+}
+
 // The automatic house room: AUTO_ENTRY_FEE (STRK, default the minimum fee),
 // AUTO_MIN_PLAYERS (default the floor), AUTO_MAX_PLAYERS (default 40), all clamped to the bounds.
 function autoRoom(b: RoomBounds) {
-  const clampFee = (x: bigint) => (x < b.minEntryFee ? b.minEntryFee : x > b.maxEntryFee ? b.maxEntryFee : x);
-  const clamp = (x: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, Math.floor(x)));
-  const feeEnv = env('AUTO_ENTRY_FEE');
-  const fee = clampFee(feeEnv ? parseStrk(feeEnv) : b.minEntryFee);
   const localMin = MODE === 'local' ? env('LOCAL_MIN_PLAYERS') : undefined;
   const localMax = MODE === 'local' ? env('LOCAL_MAX_PLAYERS') : undefined;
-  const min = clamp(Number(env('AUTO_MIN_PLAYERS', localMin ?? String(b.minPlayersFloor))), b.minPlayersFloor, b.maxPlayersCap);
-  const max = clamp(Number(env('AUTO_MAX_PLAYERS', localMax ?? '40')), min, b.maxPlayersCap);
-  return { fee, min, max };
+  return pickRoom(b, env('AUTO_ENTRY_FEE'), env('AUTO_MIN_PLAYERS', localMin ?? String(b.minPlayersFloor))!, env('AUTO_MAX_PLAYERS', localMax ?? '40')!);
 }
+
+// Rooms the owner or Fate created (LocalChain's Fate in local mode).
+const isHouse = (a: string) =>
+  houseCreators ? [houseCreators.owner, houseCreators.fate].includes(normalizeAddress(a)) : normalizeAddress(a) === normalizeAddress(LOCAL_FATE);
 
 // Bots stop one seat short of the room's max, so the lobby timer decides the
 // start and a human can still take a seat. They always reach the minimum.
@@ -243,7 +305,6 @@ async function createLocalRoom(o: { player: string; entryFee: string; minPlayers
   return id;
 }
 
-const AUTO = env('AUTO_ROUNDS', '1') !== '0';
 if (MODE === 'local') {
   if (AUTO) await newLocalRound();
 } else {
@@ -299,6 +360,7 @@ async function runnerOnDemand(id: string): Promise<RoundRunner | null> {
 }
 
 const webDist = path.join(root, 'apps/web/dist');
+const initialRooms = await chain.rooms(0);
 const ctx: AppContext = {
   chain,
   provider,
@@ -312,7 +374,8 @@ const ctx: AppContext = {
     fateReceiptPublicKey: publicKeyOf(secrets.receipt),
     gameAddress: env('GAME_ADDRESS') ?? null,
     tokenAddress: env('TOKEN_ADDRESS') ?? null,
-    explorer: env('EXPLORER_URL', 'https://sepolia.voyager.online'),
+    testnet: chain.chainId !== MAINNET,
+    explorer: env('EXPLORER_URL', defaults.explorer),
     // Browser-facing RPC. Never expose RPC_URL here: it may carry a private API key.
     rpcUrl: env('RPC_PUBLIC_URL') ?? null,
     timing: chain.timing,
@@ -324,8 +387,24 @@ const ctx: AppContext = {
     // The base config: caps, epochs, free passes and price bps. Each room's
     // fee and size come with the room (GET /api/rounds, snapshot.chain).
     config: base,
-    rooms: roomsInfo(await chain.rooms(0)),
+    rooms: roomsInfo(initialRooms),
+    // Players may open rooms only while max_live_rounds > 0; kept current.
+    playerRooms: initialRooms.maxLiveRounds > 0,
+    // false: a full room still waits for its start time.
+    startWhenFull: START_WHEN_FULL,
+    // Rounds whose treasury share this server will not claim soon (owner page).
+    treasuryPending: [] as string[],
+    forfeitsPending: false,
   },
+  health: () => ({
+    // The process answers; fateLow (no new rooms) and lastEpochAt (unix ms) carry the details.
+    ok: true,
+    chainId: chain.chainId,
+    fateLow: fate.low,
+    fateWarn: fate.warn,
+    fateStrk: fate.balance === null ? null : formatStrk(fate.balance),
+    lastEpochAt,
+  }),
   dev: local
     ? {
         join: (roundId, player) => local!.join(roundId, player),
@@ -345,25 +424,47 @@ const ctx: AppContext = {
     : null,
 };
 
+// set_room_bounds can change the bounds and challenge_seconds at any time, so
+// everything /api/info shows from them is refreshed here. Rounds never read
+// these: each keeps the config resolved from its own room (roomConfig).
 async function refreshRooms(): Promise<void> {
-  ctx.info.rooms = roomsInfo(await chain.rooms(0));
+  const b = await chain.rooms(0);
+  ctx.info.rooms = roomsInfo(b);
+  ctx.info.playerRooms = b.maxLiveRounds > 0;
+  ctx.info.timing = chain.timing;
+  if (treasury) {
+    await treasury.refresh(fate.low);
+    ctx.info.treasuryPending = treasury.pending(fate.low);
+    ctx.info.forfeitsPending = treasury.forfeitsPending(fate.low);
+  }
+  // The shown base carries the current bounds, as built at boot (starknet only).
+  if (MODE === 'starknet') ctx.info.config = withConfig({ ...base, entryFee: strkNumber(b.minEntryFee), minPlayers: b.minPlayersFloor, maxPlayers: b.maxPlayersCap });
 }
 
 createServer(ctx).listen(PORT, () => console.log(`The Curse (${MODE}) on http://localhost:${PORT}`));
+console.log(`[rooms] auto rooms ${AUTO ? 'on' : 'off'}, ${START_WHEN_FULL ? 'a full room starts at once' : 'a full room waits for its start time'}`);
+if (treasury) console.log(`[treasury] ${env('TREASURY_AUTO', '1') !== '0' ? 'Fate claims treasury shares and forfeits when due' : 'automatic claims off (TREASURY_AUTO=0): the owner page claims them'}`);
 
 // Main loop.
 let lastAutoRound = 0;
 let creatingAuto = false;
 let lastList = 0;
 let lastRooms = 0;
+let lastTreasury = 0;
 setInterval(async () => {
   if (MODE === 'starknet' && Date.now() - lastList > 30_000) {
     lastList = Date.now();
-    for (const id of await chain.listRoundIds().catch(() => [])) if (!runners.has(id)) addRunner(id);
+    const ids = await chain.listRoundIds().catch(() => null);
+    if (ids) for (const id of ids) if (!runners.has(id)) addRunner(id);
   }
   if (Date.now() - lastRooms > (MODE === 'local' ? 2_000 : 15_000)) {
     lastRooms = Date.now();
     void refreshRooms().catch(() => undefined);
+  }
+  if (chain.fateBalance && Date.now() - fate.at > FATE_CHECK_MS) void checkFate().catch((e) => console.warn('[fate] balance read failed:', (e as Error).message));
+  if (treasury && Date.now() - lastTreasury > 60_000) {
+    lastTreasury = Date.now();
+    void treasury.tick([...runners.values()], fate.low).catch((e) => console.warn('[treasury] check failed:', (e as Error).message));
   }
   if (house) void house.tick(runners.values());
   for (const r of runners.values()) {
@@ -392,7 +493,7 @@ setInterval(async () => {
   // Keep one open house room while no room that could really start soon is
   // gathering. Owner and Fate are exempt from the live room caps on-chain, so a
   // crowd of player rooms never blocks it.
-  if (MODE === 'starknet' && AUTO && !creatingAuto && Date.now() - lastAutoRound > 120_000) {
+  if (MODE === 'starknet' && AUTO && !fate.low && !creatingAuto && Date.now() - lastAutoRound > 120_000) {
     const all = [...runners.values()];
     const lobby = Number(env('LOBBY_SECONDS', '3600'));
     const b = await chain.rooms(15_000).catch(() => null);
@@ -405,7 +506,6 @@ setInterval(async () => {
       const fillable = Math.max(houseMaxMin, a0.min);
       const nowS = Math.floor(Date.now() / 1000);
       const soon = nowS + Math.min(lobby, b.maxLobbyLead);
-      const isHouse = (a: string) => !!houseCreators && [houseCreators.owner, houseCreators.fate].includes(normalizeAddress(a));
       const gathering = all.some((r) => {
         if (r.phase !== 'lobby') return false;
         const c = r.chainInfo;

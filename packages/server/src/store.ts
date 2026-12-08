@@ -71,8 +71,15 @@ export class Store {
     for (const f of fs.readdirSync(this.dir)) if (/^round-.*\.json(\.tmp)?$/.test(f)) fs.unlinkSync(path.join(this.dir, f));
   }
 
+  // Atomic like round files: a crash mid-write never leaves a half file.
   saveMeta(name: string, data: unknown): void {
-    fs.writeFileSync(path.join(this.dir, `${name}.json`), JSON.stringify(data, null, 2));
+    const target = path.join(this.dir, `${name}.json`);
+    fs.writeFileSync(`${target}.tmp`, JSON.stringify(data, null, 2));
+    fs.renameSync(`${target}.tmp`, target);
+  }
+
+  hasMeta(name: string): boolean {
+    return fs.existsSync(path.join(this.dir, `${name}.json`));
   }
 
   loadMeta<T>(name: string): T | null {
