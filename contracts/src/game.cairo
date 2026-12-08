@@ -182,7 +182,7 @@ pub mod CurseGame {
     use core::num::traits::Zero;
     use core::poseidon::poseidon_hash_span;
     use starknet::storage::{
-        Map, StorageMapReadAccess, StorageMapWriteAccess, StoragePointerReadAccess,
+        Map, StorageMapReadAccess, StorageMapWriteAccess, StoragePathEntry, StoragePointerReadAccess,
         StoragePointerWriteAccess,
     };
     use starknet::syscalls::get_block_hash_syscall;
@@ -312,23 +312,28 @@ pub mod CurseGame {
     }
 
     // ---------- internal helpers ----------
+    //
+    // Storage is read and written field by field. Config and Round each span
+    // about thirty slots, and a call pays for every slot it touches, so each
+    // function reads and writes only the fields it needs.
 
     fn only_owner(self: @ContractState) {
-        assert(get_caller_address() == self.config.read().owner, 'only owner');
+        assert(get_caller_address() == self.config.owner.read(), 'only owner');
     }
 
     fn only_fate(self: @ContractState) {
-        assert(get_caller_address() == self.config.read().fate, 'only fate');
+        assert(get_caller_address() == self.config.fate.read(), 'only fate');
     }
 
-    fn load_round(self: @ContractState, round: u64) -> Round {
-        let r = self.rounds.read(round);
-        assert(r.status != STATUS_NONE, 'no such round');
-        r
+    // The round's status, after checking that the round exists.
+    fn round_status(self: @ContractState, round: u64) -> u8 {
+        let status = self.rounds.entry(round).status.read();
+        assert(status != STATUS_NONE, 'no such round');
+        status
     }
 
     fn token(self: @ContractState) -> IERC20Dispatcher {
-        IERC20Dispatcher { contract_address: self.config.read().token }
+        IERC20Dispatcher { contract_address: self.config.token.read() }
     }
 
     fn pull(self: @ContractState, from: ContractAddress, amount: u256) {
@@ -370,9 +375,9 @@ pub mod CurseGame {
 
     // Pass n (b already bought) costs fee * (pass_bps + pass_step_bps * b) / 10000.
     // qty passes from b: fee * sum_{j<qty}(pass_bps + pass_step_bps * (b + j)) / 10000.
-    fn passes_cost(cfg: @Config, fee: u256, bought: u32, qty: u32) -> u256 {
-        let base: u256 = (*cfg.pass_bps).into();
-        let step: u256 = (*cfg.pass_step_bps).into();
+    fn passes_cost(pass_bps: u32, pass_step_bps: u32, fee: u256, bought: u32, qty: u32) -> u256 {
+        let base: u256 = pass_bps.into();
+        let step: u256 = pass_step_bps.into();
         let mut bps_sum: u256 = 0;
         let mut j: u32 = 0;
         while j < qty {
@@ -384,67 +389,67 @@ pub mod CurseGame {
     }
 
     // Lanterns are flat: fee * lantern_bps * qty / 10000.
-    fn lanterns_cost(cfg: @Config, fee: u256, qty: u32) -> u256 {
-        let bps: u256 = (*cfg.lantern_bps).into();
+    fn lanterns_cost(lantern_bps: u32, fee: u256, qty: u32) -> u256 {
+        let bps: u256 = lantern_bps.into();
         let q: u256 = qty.into();
         fee * bps * q / BPS_DENOM
     }
 
     // Charms and Mirrors double per unit of the same kind:
     // fee * bps * (2^(b+qty) - 2^b) / 10000.
-    fn items_cost(cfg: @Config, fee: u256, item: u8, bought: u32, qty: u32) -> u256 {
-        let bps = item_bps(cfg, item);
+    fn items_cost(item_bps: u32, fee: u256, bought: u32, qty: u32) -> u256 {
+        let bps: u256 = item_bps.into();
         fee * bps * (pow2(bought + qty) - pow2(bought)) / BPS_DENOM
     }
 
-    fn items_bought(st: @PlayerStats, item: u8) -> u32 {
+    fn items_bought(self: @ContractState, round: u64, player: ContractAddress, item: u8) -> u32 {
+        let sp = self.stats.entry((round, player));
         if item == ITEM_CHARM {
-            *st.charms_bought
+            sp.charms_bought.read()
         } else if item == ITEM_MIRROR {
-            *st.mirrors_bought
+            sp.mirrors_bought.read()
         } else {
             panic!("unknown item")
         }
     }
 
-    fn item_cap(cfg: @Config, item: u8) -> u32 {
+    fn item_cap(self: @ContractState, item: u8) -> u32 {
         if item == ITEM_CHARM {
-            *cfg.max_charms
+            self.config.max_charms.read()
         } else if item == ITEM_MIRROR {
-            *cfg.max_mirrors
+            self.config.max_mirrors.read()
         } else {
             panic!("unknown item")
         }
     }
 
-    fn item_bps(cfg: @Config, item: u8) -> u256 {
+    fn item_bps(self: @ContractState, item: u8) -> u32 {
         if item == ITEM_CHARM {
-            (*cfg.charm_bps).into()
+            self.config.charm_bps.read()
         } else if item == ITEM_MIRROR {
-            (*cfg.mirror_bps).into()
+            self.config.mirror_bps.read()
         } else {
             panic!("unknown item")
         }
     }
 
-    // Registers the caller as the next player of an OPEN round and pulls the
-    // room's entry fee. Used by join and by the creator's auto-join.
-    fn add_player(ref self: ContractState, round: u64, mut r: Round, caller: ContractAddress) {
-        let cfg = self.config.read();
-        assert(r.status == STATUS_OPEN, 'round not open');
-        assert(r.player_count < r.max_players, 'round full');
-        assert(get_block_timestamp() < r.start_time + cfg.cancel_grace, 'lobby closed');
-        let mut st = self.stats.read((round, caller));
-        assert(st.index_plus_one == 0, 'already joined');
-        let index = r.player_count;
-        st.index_plus_one = index + 1;
-        st.paid = r.entry_fee;
-        self.stats.write((round, caller), st);
+    // Registers the caller as the next player of a round and pulls the room's
+    // entry fee. Used by join and by the creator's auto-join; both callers have
+    // already checked that the round is OPEN.
+    fn add_player(ref self: ContractState, round: u64, caller: ContractAddress) {
+        let rp = self.rounds.entry(round);
+        let index = rp.player_count.read();
+        assert(index < rp.max_players.read(), 'round full');
+        assert(get_block_timestamp() < rp.start_time.read() + self.config.cancel_grace.read(), 'lobby closed');
+        let sp = self.stats.entry((round, caller));
+        assert(sp.index_plus_one.read() == 0, 'already joined');
+        let fee = rp.entry_fee.read();
+        sp.index_plus_one.write(index + 1);
+        sp.paid.write(fee);
         self.players.write((round, index), caller);
-        r.player_count += 1;
-        r.pool += r.entry_fee;
-        self.rounds.write(round, r);
-        pull(@self, caller, r.entry_fee);
+        rp.player_count.write(index + 1);
+        rp.pool.write(rp.pool.read() + fee);
+        pull(@self, caller, fee);
         self.emit(Joined { round, player: caller, index });
     }
 
@@ -458,67 +463,72 @@ pub mod CurseGame {
     }
 
     fn block_randomness(self: @ContractState, round: u64, tag: felt252, after_block: u64) -> felt252 {
-        let cfg = self.config.read();
-        assert(get_block_number() >= after_block + cfg.randomness_delay, 'randomness not ready');
+        assert(get_block_number() >= after_block + self.config.randomness_delay.read(), 'randomness not ready');
         let h = get_block_hash_syscall(after_block + 1).unwrap_syscall();
         poseidon_hash_span(array![h, round.into(), tag].span())
     }
 
-    fn require_live_player(self: @ContractState, round: u64, r: @Round) -> (ContractAddress, PlayerStats) {
-        assert(*r.status == STATUS_PLAYING, 'round not playing');
-        assert(!*r.game_over, 'game over');
+    // The shop serves a living player while the round plays and no epoch is
+    // resolving. Takes the status round_status returned; gives back the caller
+    // and their index plus one.
+    fn require_live_player(self: @ContractState, round: u64, status: u8) -> (ContractAddress, u32) {
+        let rp = self.rounds.entry(round);
+        assert(status == STATUS_PLAYING, 'round not playing');
+        assert(!rp.game_over.read(), 'game over');
         // While an epoch resolves the shop is shut: every purchase lands in an
         // epoch whose batch Fate has not committed yet.
-        assert(!*r.committed, 'epoch resolving, retry');
+        assert(!rp.committed.read(), 'epoch resolving, retry');
         let caller = get_caller_address();
-        let st = self.stats.read((round, caller));
-        assert(st.index_plus_one != 0, 'not a player');
-        assert(!st.eliminated, 'eliminated');
-        (caller, st)
+        let sp = self.stats.entry((round, caller));
+        let index_plus_one = sp.index_plus_one.read();
+        assert(index_plus_one != 0, 'not a player');
+        assert(!sp.eliminated.read(), 'eliminated');
+        (caller, index_plus_one)
     }
 
+    // The caller has already written the item counter it bought.
     fn record_purchase(
-        ref self: ContractState, round: u64, mut r: Round, caller: ContractAddress, mut st: PlayerStats, kind: u8, qty: u32, cost: u256,
+        ref self: ContractState, round: u64, caller: ContractAddress, index_plus_one: u32, kind: u8, qty: u32, cost: u256,
     ) {
-        st.paid += cost;
-        self.stats.write((round, caller), st);
-        r.pool += cost;
-        let seq = r.purchase_count;
-        r.purchase_count += 1;
-        self.rounds.write(round, r);
+        let sp = self.stats.entry((round, caller));
+        sp.paid.write(sp.paid.read() + cost);
+        let rp = self.rounds.entry(round);
+        rp.pool.write(rp.pool.read() + cost);
+        let seq = rp.purchase_count.read();
+        rp.purchase_count.write(seq + 1);
+        let epoch = rp.open_epoch.read();
         pull(@self, caller, cost);
-        self.emit(Purchased { round, player: caller, index: st.index_plus_one - 1, kind, qty, cost, epoch: r.open_epoch, seq });
+        self.emit(Purchased { round, player: caller, index: index_plus_one - 1, kind, qty, cost, epoch, seq });
     }
 
-    fn store_payouts(ref self: ContractState, round: u64, mut r: Round, bundle_hash: felt252, amounts: Array<u256>, finalize_after: u64) {
-        let cfg = self.config.read();
-        assert(amounts.len() == r.player_count, 'amounts length');
+    fn store_payouts(ref self: ContractState, round: u64, bundle_hash: felt252, amounts: Array<u256>, finalize_after: u64) {
+        let rp = self.rounds.entry(round);
+        assert(amounts.len() == rp.player_count.read(), 'amounts length');
         let mut total: u256 = 0;
         let mut i: u32 = 0;
         while i < amounts.len() {
             let who = self.players.read((round, i));
-            let mut st = self.stats.read((round, who));
-            st.payout = *amounts.at(i);
-            self.stats.write((round, who), st);
-            total += *amounts.at(i);
+            let amount = *amounts.at(i);
+            self.stats.entry((round, who)).payout.write(amount);
+            total += amount;
             i += 1;
         }
-        let max_payout = r.pool * (10000 - cfg.treasury_bps).into() / 10000;
+        let max_payout = rp.pool.read() * (10000 - self.config.treasury_bps.read()).into() / 10000;
         assert(total <= max_payout, 'payouts exceed pool share');
-        r.payout_total = total;
-        r.result_hash = bundle_hash;
-        r.finalize_after = finalize_after;
-        r.status = STATUS_RESULT;
-        self.rounds.write(round, r);
+        rp.payout_total.write(total);
+        rp.result_hash.write(bundle_hash);
+        rp.finalize_after.write(finalize_after);
+        rp.status.write(STATUS_RESULT);
         self.emit(ResultSubmitted { round, bundle_hash, payout_total: total, finalize_after });
     }
 
     // Ends the Antidote auction with no winner: every deposit is refunded in full.
-    fn void_antidote(ref r: Round) {
-        r.antidote_settled = true;
-        r.antidote_void = true;
-        r.antidote_winner = Zero::zero();
-        r.antidote_high = 0;
+    fn void_antidote(ref self: ContractState, round: u64) {
+        let rp = self.rounds.entry(round);
+        rp.antidote_settled.write(true);
+        rp.antidote_void.write(true);
+        rp.antidote_winner.write(Zero::zero());
+        rp.antidote_high.write(0);
     }
 
     #[abi(embed_v0)]
@@ -530,62 +540,41 @@ pub mod CurseGame {
         // same call (approve the fee first). The owner and Fate create without
         // joining (the server's automatic house room).
         fn create_round(ref self: ContractState, start_time: u64, entry_fee: u256, min_players: u32, max_players: u32) -> u64 {
-            let cfg = self.config.read();
             let caller = get_caller_address();
             let now = get_block_timestamp();
-            assert(entry_fee >= cfg.min_entry_fee, 'fee too low');
-            assert(entry_fee <= cfg.max_entry_fee, 'fee too high');
-            assert(min_players >= cfg.min_players_floor, 'min players too low');
+            assert(entry_fee >= self.config.min_entry_fee.read(), 'fee too low');
+            assert(entry_fee <= self.config.max_entry_fee.read(), 'fee too high');
+            assert(min_players >= self.config.min_players_floor.read(), 'min players too low');
             assert(max_players >= min_players, 'max below min');
-            assert(max_players <= cfg.max_players_cap, 'max players too high');
+            assert(max_players <= self.config.max_players_cap.read(), 'max players too high');
             assert(start_time >= now, 'start in the past');
-            assert(start_time <= now + cfg.max_lobby_lead, 'start too far ahead');
+            assert(start_time <= now + self.config.max_lobby_lead.read(), 'start too far ahead');
             // The live room cap and the per-creator cap bind players only, so a
             // crowd of player rooms can never lock out the house room.
-            let house = caller == cfg.owner || caller == cfg.fate;
+            let house = caller == self.config.owner.read() || caller == self.config.fate.read();
             let live = self.live_rounds.read();
             let mine = self.creator_live.read(caller);
             if !house {
-                assert(live < cfg.max_live_rounds, 'too many live rounds');
+                assert(live < self.config.max_live_rounds.read(), 'too many live rounds');
                 assert(mine < MAX_LIVE_PER_CREATOR, 'you already have a live room');
             }
             self.live_rounds.write(live + 1);
             self.creator_live.write(caller, mine + 1);
             let id = self.rounds_len.read() + 1;
             self.rounds_len.write(id);
-            let r = Round {
-                status: STATUS_OPEN,
-                start_time,
-                player_count: 0,
-                pool: 0,
-                setup_block: 0,
-                players_hash: 0,
-                seed: 0,
-                open_time: 0,
-                open_epoch: 0,
-                committed: false,
-                night_market: false,
-                last_progress: now,
-                result_hash: 0,
-                finalize_after: 0,
-                payout_total: 0,
-                treasury_claimed: false,
-                antidote_high: 0,
-                antidote_winner: Zero::zero(),
-                antidote_settled: false,
-                secret_commit: 0,
-                purchase_count: 0,
-                game_over: false,
-                antidote_void: false,
-                entry_fee,
-                min_players,
-                max_players,
-                creator: caller,
-            };
-            self.rounds.write(id, r);
+            // A new id has never been written, so every field not set here is
+            // already zero, false or the zero address.
+            let rp = self.rounds.entry(id);
+            rp.status.write(STATUS_OPEN);
+            rp.start_time.write(start_time);
+            rp.last_progress.write(now);
+            rp.entry_fee.write(entry_fee);
+            rp.min_players.write(min_players);
+            rp.max_players.write(max_players);
+            rp.creator.write(caller);
             self.emit(RoundCreated { round: id, start_time, creator: caller, entry_fee, min_players, max_players });
             if !house {
-                add_player(ref self, id, r, caller);
+                add_player(ref self, id, caller);
             }
             id
         }
@@ -594,9 +583,7 @@ pub mod CurseGame {
 
         fn set_fate(ref self: ContractState, fate: ContractAddress) {
             only_owner(@self);
-            let mut cfg = self.config.read();
-            cfg.fate = fate;
-            self.config.write(cfg);
+            self.config.fate.write(fate);
         }
 
         // claim_treasury and claim_forfeits read the treasury when called, so a
@@ -604,112 +591,115 @@ pub mod CurseGame {
         fn set_treasury(ref self: ContractState, treasury: ContractAddress) {
             only_owner(@self);
             assert(!treasury.is_zero(), 'zero treasury');
-            let mut cfg = self.config.read();
-            cfg.treasury = treasury;
-            self.config.write(cfg);
+            self.config.treasury.write(treasury);
         }
 
         fn freeze_round(ref self: ContractState, round: u64) {
             only_owner(@self);
-            let mut r = load_round(@self, round);
-            assert(r.status == STATUS_RESULT, 'not in result');
-            assert(get_block_timestamp() < r.finalize_after, 'window closed');
-            r.status = STATUS_FROZEN;
-            r.last_progress = get_block_timestamp(); // starts the owner's deadline to resolve
-            self.rounds.write(round, r);
+            let rp = self.rounds.entry(round);
+            assert(round_status(@self, round) == STATUS_RESULT, 'not in result');
+            assert(get_block_timestamp() < rp.finalize_after.read(), 'window closed');
+            rp.status.write(STATUS_FROZEN);
+            rp.last_progress.write(get_block_timestamp()); // starts the owner's deadline to resolve
             self.emit(RoundFrozen { round });
         }
 
         fn resolve_round(ref self: ContractState, round: u64, bundle_hash: felt252, amounts: Array<u256>) {
             only_owner(@self);
-            let r = load_round(@self, round);
-            assert(r.status == STATUS_FROZEN, 'not frozen');
-            store_payouts(ref self, round, r, bundle_hash, amounts, get_block_timestamp());
+            assert(round_status(@self, round) == STATUS_FROZEN, 'not frozen');
+            store_payouts(ref self, round, bundle_hash, amounts, get_block_timestamp());
         }
 
         // ---------- players ----------
 
         fn join(ref self: ContractState, round: u64) {
-            let r = load_round(@self, round);
-            add_player(ref self, round, r, get_caller_address());
+            assert(round_status(@self, round) == STATUS_OPEN, 'round not open');
+            add_player(ref self, round, get_caller_address());
         }
 
         fn buy_passes(ref self: ContractState, round: u64, qty: u32) {
-            let cfg = self.config.read();
-            let r = load_round(@self, round);
-            let (caller, mut st) = require_live_player(@self, round, @r);
+            let status = round_status(@self, round);
+            let (caller, index_plus_one) = require_live_player(@self, round, status);
             assert(qty > 0, 'qty');
-            assert(st.passes_bought + qty <= cfg.max_pass_purchases, 'pass limit');
-            let cost = discounted(passes_cost(@cfg, r.entry_fee, st.passes_bought, qty), r.night_market);
-            st.passes_bought += qty;
-            record_purchase(ref self, round, r, caller, st, KIND_PASS, qty, cost);
+            let sp = self.stats.entry((round, caller));
+            let bought = sp.passes_bought.read();
+            assert(bought + qty <= self.config.max_pass_purchases.read(), 'pass limit');
+            let rp = self.rounds.entry(round);
+            let cost = discounted(
+                passes_cost(self.config.pass_bps.read(), self.config.pass_step_bps.read(), rp.entry_fee.read(), bought, qty),
+                rp.night_market.read(),
+            );
+            sp.passes_bought.write(bought + qty);
+            record_purchase(ref self, round, caller, index_plus_one, KIND_PASS, qty, cost);
         }
 
         fn buy_lanterns(ref self: ContractState, round: u64, qty: u32) {
-            let cfg = self.config.read();
-            let r = load_round(@self, round);
-            let (caller, mut st) = require_live_player(@self, round, @r);
+            let status = round_status(@self, round);
+            let (caller, index_plus_one) = require_live_player(@self, round, status);
             assert(qty > 0, 'qty');
-            assert(st.lanterns_bought + qty <= cfg.max_lanterns, 'lantern limit');
-            let cost = discounted(lanterns_cost(@cfg, r.entry_fee, qty), r.night_market);
-            st.lanterns_bought += qty;
-            record_purchase(ref self, round, r, caller, st, KIND_LANTERN, qty, cost);
+            let sp = self.stats.entry((round, caller));
+            let bought = sp.lanterns_bought.read();
+            assert(bought + qty <= self.config.max_lanterns.read(), 'lantern limit');
+            let rp = self.rounds.entry(round);
+            let cost = discounted(lanterns_cost(self.config.lantern_bps.read(), rp.entry_fee.read(), qty), rp.night_market.read());
+            sp.lanterns_bought.write(bought + qty);
+            record_purchase(ref self, round, caller, index_plus_one, KIND_LANTERN, qty, cost);
         }
 
         fn buy_item(ref self: ContractState, round: u64, item: u8, qty: u32) {
-            let cfg = self.config.read();
-            let r = load_round(@self, round);
+            let status = round_status(@self, round);
             assert(item == ITEM_CHARM || item == ITEM_MIRROR, 'unknown item');
-            let (caller, mut st) = require_live_player(@self, round, @r);
+            let (caller, index_plus_one) = require_live_player(@self, round, status);
             assert(qty > 0, 'qty');
-            let bought = items_bought(@st, item);
-            assert(bought + qty <= item_cap(@cfg, item), 'item limit');
-            let cost = discounted(items_cost(@cfg, r.entry_fee, item, bought, qty), r.night_market);
+            let bought = items_bought(@self, round, caller, item);
+            assert(bought + qty <= item_cap(@self, item), 'item limit');
+            let rp = self.rounds.entry(round);
+            let cost = discounted(items_cost(item_bps(@self, item), rp.entry_fee.read(), bought, qty), rp.night_market.read());
+            let sp = self.stats.entry((round, caller));
             if item == ITEM_CHARM {
-                st.charms_bought += qty;
+                sp.charms_bought.write(bought + qty);
             } else {
-                st.mirrors_bought += qty;
+                sp.mirrors_bought.write(bought + qty);
             }
-            record_purchase(ref self, round, r, caller, st, item, qty, cost);
+            record_purchase(ref self, round, caller, index_plus_one, item, qty, cost);
         }
 
         fn antidote_commit(ref self: ContractState, round: u64, bid_hash: felt252, deposit: u256) {
-            let cfg = self.config.read();
-            let r = load_round(@self, round);
-            let (caller, mut st) = require_live_player(@self, round, @r);
+            let status = round_status(@self, round);
+            let (caller, _) = require_live_player(@self, round, status);
             let now = get_block_timestamp();
-            assert(now >= r.open_time + cfg.antidote_commit_start, 'auction not open');
-            assert(now < r.open_time + cfg.antidote_commit_end, 'commit phase over');
-            assert(st.antidote_bid_hash == 0, 'already committed');
+            let open_time = self.rounds.entry(round).open_time.read();
+            assert(now >= open_time + self.config.antidote_commit_start.read(), 'auction not open');
+            assert(now < open_time + self.config.antidote_commit_end.read(), 'commit phase over');
+            let sp = self.stats.entry((round, caller));
+            assert(sp.antidote_bid_hash.read() == 0, 'already committed');
             assert(bid_hash != 0 && deposit > 0, 'bad commit');
-            st.antidote_bid_hash = bid_hash;
-            st.antidote_deposit = deposit;
-            self.stats.write((round, caller), st);
+            sp.antidote_bid_hash.write(bid_hash);
+            sp.antidote_deposit.write(deposit);
             pull(@self, caller, deposit);
             self.emit(AntidoteCommitted { round, player: caller, deposit });
         }
 
         fn antidote_reveal(ref self: ContractState, round: u64, bid: u256, salt: felt252) {
-            let cfg = self.config.read();
-            let mut r = load_round(@self, round);
-            assert(r.status == STATUS_PLAYING, 'round not playing');
+            let rp = self.rounds.entry(round);
+            assert(round_status(@self, round) == STATUS_PLAYING, 'round not playing');
             let now = get_block_timestamp();
-            assert(now >= r.open_time + cfg.antidote_commit_end, 'reveal not open');
-            assert(now < r.open_time + cfg.antidote_reveal_end, 'reveal phase over');
+            let open_time = rp.open_time.read();
+            assert(now >= open_time + self.config.antidote_commit_end.read(), 'reveal not open');
+            assert(now < open_time + self.config.antidote_reveal_end.read(), 'reveal phase over');
             let caller = get_caller_address();
-            let mut st = self.stats.read((round, caller));
-            assert(st.antidote_bid_hash != 0, 'no commit');
-            assert(!st.eliminated, 'eliminated');
-            assert(st.antidote_bid == 0, 'already revealed');
+            let sp = self.stats.entry((round, caller));
+            let committed_hash = sp.antidote_bid_hash.read();
+            assert(committed_hash != 0, 'no commit');
+            assert(!sp.eliminated.read(), 'eliminated');
+            assert(sp.antidote_bid.read() == 0, 'already revealed');
             let h = poseidon_hash_span(array![bid.low.into(), bid.high.into(), salt, caller.into()].span());
-            assert(h == st.antidote_bid_hash, 'bad reveal');
-            assert(bid > 0 && bid <= st.antidote_deposit, 'bid exceeds deposit');
-            st.antidote_bid = bid;
-            self.stats.write((round, caller), st);
-            if bid > r.antidote_high {
-                r.antidote_high = bid;
-                r.antidote_winner = caller;
-                self.rounds.write(round, r);
+            assert(h == committed_hash, 'bad reveal');
+            assert(bid > 0 && bid <= sp.antidote_deposit.read(), 'bid exceeds deposit');
+            sp.antidote_bid.write(bid);
+            if bid > rp.antidote_high.read() {
+                rp.antidote_high.write(bid);
+                rp.antidote_winner.write(caller);
             }
             self.emit(AntidoteRevealed { round, player: caller, bid });
         }
@@ -719,129 +709,126 @@ pub mod CurseGame {
         // epoch that is open. A dead winner, or a game that is already over,
         // voids the auction and every deposit comes back.
         fn antidote_settle(ref self: ContractState, round: u64) {
-            let cfg = self.config.read();
-            let mut r = load_round(@self, round);
-            assert(r.status == STATUS_PLAYING, 'round not playing');
-            assert(!r.antidote_settled, 'already settled');
-            assert(!r.committed, 'epoch resolving, retry');
-            assert(get_block_timestamp() >= r.open_time + cfg.antidote_reveal_end, 'reveal not over');
-            if r.antidote_winner.is_zero() || r.game_over {
-                void_antidote(ref r);
-                self.rounds.write(round, r);
+            let rp = self.rounds.entry(round);
+            assert(round_status(@self, round) == STATUS_PLAYING, 'round not playing');
+            assert(!rp.antidote_settled.read(), 'already settled');
+            assert(!rp.committed.read(), 'epoch resolving, retry');
+            assert(get_block_timestamp() >= rp.open_time.read() + self.config.antidote_reveal_end.read(), 'reveal not over');
+            let winner = rp.antidote_winner.read();
+            if winner.is_zero() || rp.game_over.read() {
+                void_antidote(ref self, round);
                 return;
             }
-            let mut st = self.stats.read((round, r.antidote_winner));
-            if st.eliminated {
-                void_antidote(ref r);
-                self.rounds.write(round, r);
+            let sp = self.stats.entry((round, winner));
+            if sp.eliminated.read() {
+                void_antidote(ref self, round);
                 return;
             }
-            r.antidote_settled = true;
-            r.pool += r.antidote_high;
-            st.paid += r.antidote_high; // refunded with the rest if the round is ever cancelled
-            self.stats.write((round, r.antidote_winner), st);
-            let seq = r.purchase_count;
-            r.purchase_count += 1;
-            self.rounds.write(round, r);
-            self.emit(AntidoteWon { round, player: r.antidote_winner, index: st.index_plus_one - 1, bid: r.antidote_high, epoch: r.open_epoch, seq });
+            let high = rp.antidote_high.read();
+            rp.antidote_settled.write(true);
+            rp.pool.write(rp.pool.read() + high);
+            sp.paid.write(sp.paid.read() + high); // refunded with the rest if the round is ever cancelled
+            let seq = rp.purchase_count.read();
+            rp.purchase_count.write(seq + 1);
+            let index = sp.index_plus_one.read() - 1;
+            self.emit(AntidoteWon { round, player: winner, index, bid: high, epoch: rp.open_epoch.read(), seq });
         }
 
         fn antidote_withdraw(ref self: ContractState, round: u64) {
-            let r = load_round(@self, round);
-            let cancelled = r.status == STATUS_CANCELLED;
-            assert(r.antidote_settled || cancelled, 'not settled');
+            let rp = self.rounds.entry(round);
+            let cancelled = round_status(@self, round) == STATUS_CANCELLED;
+            let settled = rp.antidote_settled.read();
+            assert(settled || cancelled, 'not settled');
             let caller = get_caller_address();
-            let mut st = self.stats.read((round, caller));
-            assert(st.antidote_deposit > 0, 'nothing to withdraw');
-            assert(!st.antidote_withdrawn, 'already withdrawn');
-            let real_auction = r.antidote_settled && !r.antidote_void;
+            let sp = self.stats.entry((round, caller));
+            let deposit = sp.antidote_deposit.read();
+            assert(deposit > 0, 'nothing to withdraw');
+            assert(!sp.antidote_withdrawn.read(), 'already withdrawn');
+            let real_auction = settled && !rp.antidote_void.read();
             // The winner's bid already sits in the pot (and in their refundable total).
-            let keep = if real_auction && caller == r.antidote_winner {
-                r.antidote_high
+            let keep = if real_auction && caller == rp.antidote_winner.read() {
+                rp.antidote_high.read()
             } else {
                 0
             };
             // A living bidder who never revealed loses 10%, so a commit cannot be a free option.
-            let forfeit = if real_auction && !cancelled && st.antidote_bid == 0 && !st.eliminated {
-                st.antidote_deposit / 10
+            let forfeit = if real_auction && !cancelled && sp.antidote_bid.read() == 0 && !sp.eliminated.read() {
+                deposit / 10
             } else {
                 0
             };
-            st.antidote_withdrawn = true;
-            self.stats.write((round, caller), st);
+            sp.antidote_withdrawn.write(true);
             if forfeit > 0 {
                 self.forfeits.write(self.forfeits.read() + forfeit);
             }
-            push(@self, caller, st.antidote_deposit - keep - forfeit);
+            push(@self, caller, deposit - keep - forfeit);
         }
 
         fn claim(ref self: ContractState, round: u64) {
-            let r = load_round(@self, round);
-            assert(r.status == STATUS_RESULT, 'no result');
-            assert(get_block_timestamp() >= r.finalize_after, 'challenge window');
+            let rp = self.rounds.entry(round);
+            assert(round_status(@self, round) == STATUS_RESULT, 'no result');
+            assert(get_block_timestamp() >= rp.finalize_after.read(), 'challenge window');
             let caller = get_caller_address();
-            let mut st = self.stats.read((round, caller));
-            assert(!st.claimed, 'already claimed');
-            assert(st.payout > 0, 'nothing to claim');
-            st.claimed = true;
-            self.stats.write((round, caller), st);
-            push(@self, caller, st.payout);
-            self.emit(Claimed { round, player: caller, amount: st.payout });
+            let sp = self.stats.entry((round, caller));
+            assert(!sp.claimed.read(), 'already claimed');
+            let payout = sp.payout.read();
+            assert(payout > 0, 'nothing to claim');
+            sp.claimed.write(true);
+            push(@self, caller, payout);
+            self.emit(Claimed { round, player: caller, amount: payout });
         }
 
         fn claim_refund(ref self: ContractState, round: u64) {
-            let r = load_round(@self, round);
-            assert(r.status == STATUS_CANCELLED, 'not cancelled');
+            assert(round_status(@self, round) == STATUS_CANCELLED, 'not cancelled');
             let caller = get_caller_address();
-            let mut st = self.stats.read((round, caller));
-            assert(st.index_plus_one != 0, 'not a player');
-            assert(!st.claimed, 'already refunded');
-            st.claimed = true;
-            self.stats.write((round, caller), st);
-            push(@self, caller, st.paid);
-            self.emit(Refunded { round, player: caller, amount: st.paid });
+            let sp = self.stats.entry((round, caller));
+            assert(sp.index_plus_one.read() != 0, 'not a player');
+            assert(!sp.claimed.read(), 'already refunded');
+            sp.claimed.write(true);
+            let paid = sp.paid.read();
+            push(@self, caller, paid);
+            self.emit(Refunded { round, player: caller, amount: paid });
         }
 
         // Anyone may cancel a round that never reached the minimum, or one where
         // Fate stopped making progress. The owner may cancel before play starts,
         // and a creator may cancel their own OPEN room while they are its only player.
         fn cancel_round(ref self: ContractState, round: u64) {
-            let cfg = self.config.read();
-            let mut r = load_round(@self, round);
+            let rp = self.rounds.entry(round);
+            let prior = round_status(@self, round);
             let now = get_block_timestamp();
             let caller = get_caller_address();
-            let prior = r.status;
-            let allowed = if r.status == STATUS_OPEN {
+            let allowed = if prior == STATUS_OPEN {
                 // The lobby closes at start_time + cancel_grace; a round that has not
                 // started by then can be cancelled by anyone, whatever the count.
-                let sole_creator = caller == r.creator
-                    && r.player_count == 1
+                let sole_creator = caller == rp.creator.read()
+                    && rp.player_count.read() == 1
                     && self.players.read((round, 0)) == caller;
-                caller == cfg.owner || now >= r.start_time + cfg.cancel_grace || sole_creator
-            } else if r.status == STATUS_STARTING {
-                caller == cfg.owner || now >= r.last_progress + cfg.stall_timeout
-            } else if r.status == STATUS_PLAYING {
-                now >= r.last_progress + cfg.stall_timeout
-            } else if r.status == STATUS_FROZEN {
+                caller == self.config.owner.read()
+                    || now >= rp.start_time.read() + self.config.cancel_grace.read()
+                    || sole_creator
+            } else if prior == STATUS_STARTING {
+                caller == self.config.owner.read() || now >= rp.last_progress.read() + self.config.stall_timeout.read()
+            } else if prior == STATUS_PLAYING {
+                now >= rp.last_progress.read() + self.config.stall_timeout.read()
+            } else if prior == STATUS_FROZEN {
                 // The owner did not resolve a frozen round in time: everyone gets refunds.
-                now >= r.last_progress + cfg.cancel_grace
+                now >= rp.last_progress.read() + self.config.cancel_grace.read()
             } else {
                 false
             };
             assert(allowed, 'cannot cancel');
-            r.status = STATUS_CANCELLED;
-            self.rounds.write(round, r);
+            rp.status.write(STATUS_CANCELLED);
             // A FROZEN round already left play through submit_result.
             if prior == STATUS_OPEN || prior == STATUS_STARTING || prior == STATUS_PLAYING {
-                leave_play(ref self, r.creator);
+                leave_play(ref self, rp.creator.read());
             }
             self.emit(Cancelled { round });
         }
 
         fn flag_round(ref self: ContractState, round: u64, reason: felt252) {
-            let r = load_round(@self, round);
-            assert(r.status == STATUS_RESULT, 'not in result');
-            assert(get_block_timestamp() < r.finalize_after, 'window closed');
+            assert(round_status(@self, round) == STATUS_RESULT, 'not in result');
+            assert(get_block_timestamp() < self.rounds.entry(round).finalize_after.read(), 'window closed');
             self.emit(Flagged { round, by: get_caller_address(), reason });
         }
 
@@ -849,69 +836,75 @@ pub mod CurseGame {
             let amount = self.forfeits.read();
             assert(amount > 0, 'nothing to claim');
             self.forfeits.write(0);
-            push(@self, self.config.read().treasury, amount);
+            push(@self, self.config.treasury.read(), amount);
         }
 
         // ---------- Fate ----------
 
         fn start_round(ref self: ContractState, round: u64, players_hash: felt252, player_count: u32, secret_commit: felt252) {
             only_fate(@self);
-            let mut r = load_round(@self, round);
-            assert(r.status == STATUS_OPEN, 'round not open');
-            assert(r.player_count >= r.min_players, 'not enough players');
+            let rp = self.rounds.entry(round);
+            assert(round_status(@self, round) == STATUS_OPEN, 'round not open');
+            let count = rp.player_count.read();
+            assert(count >= rp.min_players.read(), 'not enough players');
             // players_hash must cover exactly the players the contract holds.
-            assert(player_count == r.player_count, 'player count changed');
+            assert(player_count == count, 'player count changed');
             assert(secret_commit != 0, 'missing secret commit');
-            assert(get_block_timestamp() >= r.start_time || r.player_count == r.max_players, 'too early');
-            r.status = STATUS_STARTING;
-            r.setup_block = get_block_number();
-            r.players_hash = players_hash;
-            r.secret_commit = secret_commit;
-            r.last_progress = get_block_timestamp();
-            self.rounds.write(round, r);
-            self.emit(RoundStarting { round, setup_block: r.setup_block, players_hash, secret_commit });
+            assert(get_block_timestamp() >= rp.start_time.read() || count == rp.max_players.read(), 'too early');
+            let setup_block = get_block_number();
+            rp.status.write(STATUS_STARTING);
+            rp.setup_block.write(setup_block);
+            rp.players_hash.write(players_hash);
+            rp.secret_commit.write(secret_commit);
+            rp.last_progress.write(get_block_timestamp());
+            self.emit(RoundStarting { round, setup_block, players_hash, secret_commit });
         }
 
         fn open_round(ref self: ContractState, round: u64, state_hash: felt252, risk_list: Array<u32>) {
             only_fate(@self);
-            let mut r = load_round(@self, round);
-            assert(r.status == STATUS_STARTING, 'round not starting');
-            let seed = block_randomness(@self, round, 'setup', r.setup_block);
-            r.seed = seed;
-            r.status = STATUS_PLAYING;
-            r.open_time = get_block_timestamp();
-            r.open_epoch = 0;
-            r.committed = false;
-            r.last_progress = r.open_time;
-            self.rounds.write(round, r);
+            let rp = self.rounds.entry(round);
+            assert(round_status(@self, round) == STATUS_STARTING, 'round not starting');
+            let seed = block_randomness(@self, round, 'setup', rp.setup_block.read());
+            let now = get_block_timestamp();
+            rp.seed.write(seed);
+            rp.status.write(STATUS_PLAYING);
+            rp.open_time.write(now);
+            rp.last_progress.write(now);
+            // open_epoch is still 0 and committed still false: only commit_epoch
+            // and finalize_epoch change them, and both need a PLAYING round.
             self.emit(RoundOpened { round, seed, state_hash, risk_list: risk_list.span() });
         }
 
         fn commit_epoch(ref self: ContractState, round: u64, epoch: u32, actions_hash: felt252, purchase_count: u32) {
             only_fate(@self);
-            let mut r = load_round(@self, round);
-            assert(r.status == STATUS_PLAYING, 'round not playing');
-            assert(!r.game_over, 'game over');
-            assert(epoch == r.open_epoch, 'wrong epoch');
-            assert(!r.committed, 'already committed');
+            let rp = self.rounds.entry(round);
+            assert(round_status(@self, round) == STATUS_PLAYING, 'round not playing');
+            assert(!rp.game_over.read(), 'game over');
+            assert(epoch == rp.open_epoch.read(), 'wrong epoch');
+            assert(!rp.committed.read(), 'already committed');
             // The batch must credit every purchase made so far, no more, no less.
-            assert(purchase_count == r.purchase_count, 'purchases changed');
+            assert(purchase_count == rp.purchase_count.read(), 'purchases changed');
             let block = get_block_number();
-            self.epochs.write((round, epoch), EpochInfo { actions_hash, commit_block: block, randomness: 0, state_hash: 0, finalized: false });
-            r.committed = true;
-            r.last_progress = get_block_timestamp();
-            self.rounds.write(round, r);
+            // Each epoch is committed once (open_epoch only grows), so its other
+            // fields are still zero.
+            let ep = self.epochs.entry((round, epoch));
+            ep.actions_hash.write(actions_hash);
+            ep.commit_block.write(block);
+            rp.committed.write(true);
+            rp.last_progress.write(get_block_timestamp());
             self.emit(EpochCommitted { round, epoch, actions_hash, commit_block: block });
         }
 
         fn reveal_randomness(ref self: ContractState, round: u64, epoch: u32) -> felt252 {
-            let mut info = self.epochs.read((round, epoch));
-            assert(info.commit_block != 0, 'epoch not committed');
-            if info.randomness == 0 {
-                info.randomness = block_randomness(@self, round, epoch.into(), info.commit_block);
-                self.epochs.write((round, epoch), info);
+            let ep = self.epochs.entry((round, epoch));
+            let commit_block = ep.commit_block.read();
+            assert(commit_block != 0, 'epoch not committed');
+            let mut randomness = ep.randomness.read();
+            if randomness == 0 {
+                randomness = block_randomness(@self, round, epoch.into(), commit_block);
+                ep.randomness.write(randomness);
             }
-            info.randomness
+            randomness
         }
 
         fn finalize_epoch(
@@ -925,59 +918,53 @@ pub mod CurseGame {
             game_over: bool,
         ) {
             only_fate(@self);
-            let mut r = load_round(@self, round);
-            assert(r.status == STATUS_PLAYING, 'round not playing');
-            assert(epoch == r.open_epoch && r.committed, 'epoch not committed');
+            let rp = self.rounds.entry(round);
+            assert(round_status(@self, round) == STATUS_PLAYING, 'round not playing');
+            assert(epoch == rp.open_epoch.read() && rp.committed.read(), 'epoch not committed');
             let randomness = self.reveal_randomness(round, epoch);
-            let mut info = self.epochs.read((round, epoch));
-            info.state_hash = state_hash;
-            info.finalized = true;
-            self.epochs.write((round, epoch), info);
+            let ep = self.epochs.entry((round, epoch));
+            ep.state_hash.write(state_hash);
+            ep.finalized.write(true);
+            let player_count = rp.player_count.read();
             let mut i: u32 = 0;
             while i < eliminated.len() {
                 let idx = *eliminated.at(i);
-                assert(idx < r.player_count, 'bad index');
+                assert(idx < player_count, 'bad index');
                 let who = self.players.read((round, idx));
-                let mut st = self.stats.read((round, who));
-                st.eliminated = true;
-                self.stats.write((round, who), st);
+                self.stats.entry((round, who)).eliminated.write(true);
                 i += 1;
             }
-            r.open_epoch = epoch + 1;
-            r.committed = false;
-            r.night_market = night_market;
-            r.game_over = game_over;
-            r.last_progress = get_block_timestamp();
-            self.rounds.write(round, r);
+            rp.open_epoch.write(epoch + 1);
+            rp.committed.write(false);
+            rp.night_market.write(night_market);
+            rp.game_over.write(game_over);
+            rp.last_progress.write(get_block_timestamp());
             self.emit(EpochFinalized { round, epoch, randomness, state_hash, risk_list: risk_list.span(), eliminated: eliminated.span(), night_market });
         }
 
         fn submit_result(ref self: ContractState, round: u64, bundle_hash: felt252, amounts: Array<u256>) {
             only_fate(@self);
-            let cfg = self.config.read();
-            let mut r = load_round(@self, round);
-            assert(r.status == STATUS_PLAYING, 'round not playing');
-            assert(r.game_over, 'game not over');
+            let rp = self.rounds.entry(round);
+            assert(round_status(@self, round) == STATUS_PLAYING, 'round not playing');
+            assert(rp.game_over.read(), 'game not over');
             // An auction still running when the game ends can no longer matter: void it
             // so the result never waits for the auction clock.
-            if !r.antidote_settled {
-                void_antidote(ref r);
+            if !rp.antidote_settled.read() {
+                void_antidote(ref self, round);
             }
             // PLAYING to RESULT: the round leaves play here and only here
             // (resolve_round later goes FROZEN to RESULT and must not count again).
-            leave_play(ref self, r.creator);
-            store_payouts(ref self, round, r, bundle_hash, amounts, get_block_timestamp() + cfg.challenge_seconds);
+            leave_play(ref self, rp.creator.read());
+            store_payouts(ref self, round, bundle_hash, amounts, get_block_timestamp() + self.config.challenge_seconds.read());
         }
 
         fn claim_treasury(ref self: ContractState, round: u64) {
-            let cfg = self.config.read();
-            let mut r = load_round(@self, round);
-            assert(r.status == STATUS_RESULT, 'no result');
-            assert(get_block_timestamp() >= r.finalize_after, 'challenge window');
-            assert(!r.treasury_claimed, 'already claimed');
-            r.treasury_claimed = true;
-            self.rounds.write(round, r);
-            push(@self, cfg.treasury, r.pool - r.payout_total);
+            let rp = self.rounds.entry(round);
+            assert(round_status(@self, round) == STATUS_RESULT, 'no result');
+            assert(get_block_timestamp() >= rp.finalize_after.read(), 'challenge window');
+            assert(!rp.treasury_claimed.read(), 'already claimed');
+            rp.treasury_claimed.write(true);
+            push(@self, self.config.treasury.read(), rp.pool.read() - rp.payout_total.read());
         }
 
         // ---------- views ----------
@@ -1009,23 +996,23 @@ pub mod CurseGame {
         // Price views quote with the round's own fee and night market. They do
         // not check caps; item_price panics on an unknown item (including 3).
         fn pass_price(self: @ContractState, round: u64, player: ContractAddress, qty: u32) -> u256 {
-            let cfg = self.config.read();
-            let r = self.rounds.read(round);
-            let st = self.stats.read((round, player));
-            discounted(passes_cost(@cfg, r.entry_fee, st.passes_bought, qty), r.night_market)
+            let rp = self.rounds.entry(round);
+            let bought = self.stats.entry((round, player)).passes_bought.read();
+            discounted(
+                passes_cost(self.config.pass_bps.read(), self.config.pass_step_bps.read(), rp.entry_fee.read(), bought, qty),
+                rp.night_market.read(),
+            )
         }
 
         fn lantern_price(self: @ContractState, round: u64, player: ContractAddress, qty: u32) -> u256 {
-            let cfg = self.config.read();
-            let r = self.rounds.read(round);
-            discounted(lanterns_cost(@cfg, r.entry_fee, qty), r.night_market)
+            let rp = self.rounds.entry(round);
+            discounted(lanterns_cost(self.config.lantern_bps.read(), rp.entry_fee.read(), qty), rp.night_market.read())
         }
 
         fn item_price(self: @ContractState, round: u64, player: ContractAddress, item: u8, qty: u32) -> u256 {
-            let cfg = self.config.read();
-            let r = self.rounds.read(round);
-            let st = self.stats.read((round, player));
-            discounted(items_cost(@cfg, r.entry_fee, item, items_bought(@st, item), qty), r.night_market)
+            let rp = self.rounds.entry(round);
+            let bought = items_bought(self, round, player, item);
+            discounted(items_cost(item_bps(self, item), rp.entry_fee.read(), bought, qty), rp.night_market.read())
         }
 
         fn forfeits(self: @ContractState) -> u256 {

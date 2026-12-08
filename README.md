@@ -2,7 +2,7 @@
 
 **A hidden-information survival game on Starknet. Somebody in the village is cursed. Nobody knows who, not even them.**
 
-Live demo (Starknet Sepolia): **https://the-curse-self.vercel.app**
+Live demo (Starknet Sepolia): **https://curse.moonshiftlabs.xyz**
 Game contract: [`0x64e132089a276ba37b0ef34ab7caff3c7c948d039946a67ff939e2c04ae7cc6`](https://sepolia.voyager.online/contract/0x64e132089a276ba37b0ef34ab7caff3c7c948d039946a67ff939e2c04ae7cc6)
 
 ## The game
